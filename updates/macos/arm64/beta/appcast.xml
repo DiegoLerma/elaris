@@ -3,17 +3,18 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
 --><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
     <channel>
         <title>Elaris</title>
+        <sparkle:bundleIdentifier>org.elarisbrowser.Elaris</sparkle:bundleIdentifier>
         <item>
-            <title>0.2.0</title>
-            <pubDate>Thu, 24 Dec 2026 11:14:01 +0000</pubDate>
-            <sparkle:version>3.0.99</sparkle:version>
-            <sparkle:shortVersionString>0.2.0</sparkle:shortVersionString>
+            <title>0.3.0</title>
+            <pubDate>Sun, 27 Dec 2026 14:44:29 +0000</pubDate>
+            <sparkle:version>4.0.99</sparkle:version>
+            <sparkle:shortVersionString>0.3.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.4</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/obliqueco/elaris/releases/download/v0.2.0/Elaris-0.2.0-macos-arm64.dmg" length="127402252" type="application/octet-stream" sparkle:edSignature="URwGo3d27EHEsex68li2nTii7y8YmiSOBzv4zhYS8jBk5B3KMPo6oYNFIHKMOnyrAGO6VGBF7ySL6+gdtwFhAw=="></enclosure>
+            <enclosure url="https://github.com/obliqueco/elaris/releases/download/v0.3.0/Elaris-0.3.0-macos-arm64.dmg" length="123389647" type="application/octet-stream" sparkle:edSignature="ibghjiWki/MdRPveO5CDD5n6BFkaGPk7wavc9kn6NembRh7XWMDFTWVY2f5UWBaQ1w3/u9f5f9m/WyimmTnXBA=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: sKPmbRBDAnuhLJdnaityXVZv2lHqHxC0IUs2avUDnvzwLsTc2+jnOpkW6/GkCWUE1muhUMDKNeY5HKfloFvCBg==
-length: 1134
+edSignature: WzsI5Uzc2zFOYAJD79/sefqOiG213ZU85uqwmUnEd9sQJ4kOfPu+aunIica1gbr55pNiS72iuBssbi3xGRW+Ag==
+length: 1220
 -->
