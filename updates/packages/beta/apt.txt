@@ -1,1 +1,1 @@
-https://github.com/obliqueco/elaris/releases/download/v0.3.0/
+https://github.com/obliqueco/elaris/releases/download/v0.4.0/
