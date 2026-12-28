@@ -110,10 +110,12 @@ fn a_fast_flick_across_icons_moves_the_close_badge_without_rebuilding() {
         window.frame(TICK);
     }
     assert!(badge(&window, first).0 > 0.99);
+    let after_hover = window.stats.commits;
     for _ in 0..32 {
         window.wheel_event(WheelEvent::new(-16.0, 0.0).at(x, y).precise(true));
         window.frame(TICK);
     }
+    let after_scroll = window.stats.commits;
     for _ in 0..30 {
         window.frame(TICK);
     }
@@ -134,7 +136,10 @@ fn a_fast_flick_across_icons_moves_the_close_badge_without_rebuilding() {
     let (scale, opacity) = badge(&window, last);
     assert!(scale > 0.99 && opacity > 0.99);
     assert!(window.presented("tab-preview").is_none());
-    assert_eq!(window.stats.commits, before);
+    assert_eq!(
+        window.stats.commits, before,
+        "commits after hover: {after_hover}, after scroll: {after_scroll}"
+    );
 
     settle(&mut window);
     assert_eq!(hover::displayed(&window.state), Some(last));
