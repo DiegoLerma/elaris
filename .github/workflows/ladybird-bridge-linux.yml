@@ -10,6 +10,8 @@ on:
       - ".github/actions/bridge-runtime/**"
       - ".clang-tidy"
       - "src/ladybird/**"
+      # Run the native suite for changes to the sidebar reveal test fixture.
+      - "src/app/tests/sidebar/reveal.rs"
       - "src/engine/runtime/tests/two_profiles.rs"
       - "src/engine/runtime/tests/two_profiles/**"
       - "examples/**"
