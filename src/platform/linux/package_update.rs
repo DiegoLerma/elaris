@@ -2,48 +2,51 @@
 
 //! Detects in-place APT/DNF package replacements on Linux and coordinates a clean relaunch.
 //!
-//! Package managers replace `/usr/lib{,64}/elaris/{bin,lib,libexec,share}` atomically via
-//! temporary files and `rename()` while an older browser process is still running. On-demand
-//! helpers (such as `ladybird-media`) can then launch against mismatched shared libraries until
-//! the browser restarts. The on-disk checks provide a best-effort consistency guard rather than
-//! an OS package-manager transaction lock.
+//! Package managers replace `/usr/lib{,64}/elaris/{bin,lib,libexec,share}` through temporary files
+//! and `rename()` while an older browser process is still running. On-demand helpers (such as
+//! `ladybird-media`) can then launch against mismatched shared libraries until the browser
+//! restarts. The on-disk checks are a best-effort consistency guard, not a package-manager lock.
 
-use std::fs::{self, Metadata};
+use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, mpsc};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::{self, Thread};
+use std::time::Duration;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 const SETTLE_INTERVAL: Duration = Duration::from_secs(5);
-const NUDGE_COOLDOWN: Duration = Duration::from_secs(5);
-const DELETED_SUFFIX: &str = " (deleted)";
 const ROOT_UID: u32 = 0;
+
+/// Device, inode, size and modification time of one entry.
+type Stamp = (u64, u64, u64, i64, i64);
+type Fingerprint = [Stamp; TRACKED.len()];
+
+/// What identifies a build, as path, whether it is a directory and required mode. The executable
+/// comes first. Directory times reveal replaced files that are not listed themselves.
+const TRACKED: [(&str, bool, u32); 8] = [
+    ("bin/elaris", false, 0o555),
+    ("lib/libelaris_ladybird.so", false, 0o444),
+    ("libexec/ladybird-render", false, 0o555),
+    ("libexec/ladybird-media", false, 0o555),
+    ("bin", true, 0o555),
+    ("lib", true, 0o555),
+    ("libexec", true, 0o555),
+    ("share/Lagom", true, 0o555),
+];
 
 /// Lifecycle of a detected on-disk Linux package replacement.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[repr(u8)]
 pub(crate) enum Status {
     #[default]
-    Idle = 0,
-    RestartRequired = 1,
-    Restarting = 2,
+    Idle,
+    RestartRequired,
+    Restarting,
 }
 
-impl Status {
-    fn from_u8(value: u8) -> Self {
-        match value {
-            1 => Self::RestartRequired,
-            2 => Self::Restarting,
-            _ => Self::Idle,
-        }
-    }
-}
-
-/// Outcome of re-checking the package tree before initiating a coordinated restart.
+/// Outcome of re-checking the package tree on the way to a coordinated restart.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RestartCheck {
     Ready,
@@ -51,303 +54,230 @@ pub(crate) enum RestartCheck {
     Unavailable,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Baseline {
-    running_exe: (u64, u64),
-    initial_tree: Option<TreeFingerprint>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Installation {
-    manager: &'static str,
-    prefix: PathBuf,
-    executable: PathBuf,
-    baseline: Baseline,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct TreeFingerprint {
-    executable: (u64, u64),
-    executable_size: u64,
-    executable_mtime: (i64, i64),
-    bridge: (u64, u64),
-    bridge_size: u64,
-    bridge_mtime: (i64, i64),
-    dir_mtimes: [(i64, i64); 4],
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Candidate {
-    Unchanged,
-    Changed(TreeFingerprint),
-    Unavailable,
-}
-
 #[derive(Debug, Default)]
-struct WatcherState {
-    status: Status,
-    pending: Option<TreeFingerprint>,
-    confirmed: Option<TreeFingerprint>,
-    toast_dismissed: bool,
-    approved: Option<TreeFingerprint>,
+struct Watcher {
+    /// A replacement seen once, which counts when the next check finds it unchanged.
+    pending: Option<Fingerprint>,
+    confirmed: Option<Fingerprint>,
+    dismissed: bool,
+    restarting: bool,
+    approved: bool,
 }
 
-impl WatcherState {
-    /// Applies one on-disk inspection. Returns whether visible UI state changed and whether
-    /// another quick check is needed to confirm the package tree settled.
-    fn apply(&mut self, candidate: Candidate) -> (bool, bool) {
-        if self.status == Status::Restarting {
-            return (false, false);
-        }
-        match candidate {
-            Candidate::Unchanged | Candidate::Unavailable => {
-                self.pending = None;
-                let changed = self.status != Status::Idle;
-                if changed {
-                    self.status = Status::Idle;
-                    self.confirmed = None;
-                    self.toast_dismissed = false;
-                    self.approved = None;
-                }
-                (changed, false)
-            }
-            Candidate::Changed(fingerprint) => match self.status {
-                Status::Idle => {
-                    if self.pending == Some(fingerprint) {
-                        self.pending = None;
-                        self.status = Status::RestartRequired;
-                        self.confirmed = Some(fingerprint);
-                        self.toast_dismissed = false;
-                        (true, false)
-                    } else {
-                        self.pending = Some(fingerprint);
-                        (false, true)
-                    }
-                }
-                Status::RestartRequired => {
-                    if self.confirmed == Some(fingerprint) {
-                        self.pending = None;
-                        (false, false)
-                    } else if self.pending == Some(fingerprint) {
-                        // A second upgrade settled on disk; re-show the notice for the new build.
-                        self.pending = None;
-                        self.confirmed = Some(fingerprint);
-                        let changed = std::mem::replace(&mut self.toast_dismissed, false);
-                        (changed, false)
-                    } else {
-                        self.pending = Some(fingerprint);
-                        (false, true)
-                    }
-                }
-                Status::Restarting => (false, false),
-            },
+impl Watcher {
+    fn status(&self) -> Status {
+        match self.confirmed {
+            Some(_) if self.restarting => Status::Restarting,
+            Some(_) => Status::RestartRequired,
+            None => Status::Idle,
         }
     }
 
-    /// Returns the confirmed build only when it is ready and no newer replacement is settling.
-    fn restart_target(&self) -> Result<TreeFingerprint, RestartCheck> {
-        if self.status != Status::RestartRequired {
-            return Err(RestartCheck::Unavailable);
-        }
-        if self.pending.is_some() {
-            return Err(RestartCheck::Updating);
-        }
-        self.confirmed.ok_or(RestartCheck::Unavailable)
-    }
-
-    fn begin_restart(&mut self) -> bool {
-        if self.restart_target().is_err() {
+    /// Applies one inspection of the disk. Returns whether what the user sees changed.
+    fn observe(&mut self, found: Option<Fingerprint>) -> bool {
+        if self.restarting {
             return false;
         }
-        self.status = Status::Restarting;
-        self.approved = None;
-        true
-    }
-
-    fn approve_restart(&mut self) -> bool {
-        if self.status != Status::Restarting {
+        if found.is_none() {
+            return std::mem::take(self).confirmed.is_some();
+        }
+        if found == self.confirmed {
+            self.pending = None;
             return false;
         }
-        let Some(confirmed) = self.confirmed else {
+        if found != self.pending {
+            self.pending = found;
             return false;
+        }
+        // A later upgrade brings a dismissed notice back.
+        let changed = self.confirmed.is_none() || self.dismissed;
+        *self = Self {
+            confirmed: found,
+            ..Self::default()
         };
-        self.approved = Some(confirmed);
-        true
-    }
-
-    fn cancel_restart(&mut self) -> bool {
-        let changed = self.status == Status::Restarting || self.approved.is_some();
-        self.approved = None;
-        if self.status == Status::Restarting {
-            self.status = if self.confirmed.is_some() {
-                Status::RestartRequired
-            } else {
-                Status::Idle
-            };
-        }
         changed
     }
-
-    fn dismiss_toast(&mut self) -> bool {
-        if self.status != Status::RestartRequired || self.toast_dismissed {
-            return false;
-        }
-        self.toast_dismissed = true;
-        true
-    }
-
-    fn should_show_toast(&self) -> bool {
-        self.status == Status::RestartRequired && !self.toast_dismissed
-    }
-
-    fn take_approved(&mut self) -> Option<TreeFingerprint> {
-        self.approved.take()
-    }
 }
 
-struct Shared {
-    state: WatcherState,
-    nudge: Option<mpsc::SyncSender<()>>,
-    last_nudge: Option<Instant>,
+/// The native package installation this process runs from.
+struct Package {
+    manager: &'static str,
+    prefix: PathBuf,
+    uid: u32,
+    /// The tree at startup, unless it was already replaced by then.
+    baseline: Option<Fingerprint>,
+    watcher: Mutex<Watcher>,
+    thread: OnceLock<Option<Thread>>,
 }
 
-static INSTALLATION: OnceLock<Option<Installation>> = OnceLock::new();
-static SHARED: OnceLock<Mutex<Shared>> = OnceLock::new();
-static REVISION: AtomicU64 = AtomicU64::new(0);
-static STATUS: AtomicU8 = AtomicU8::new(Status::Idle as u8);
-static SHOW_TOAST: AtomicBool = AtomicBool::new(false);
+static PACKAGE: OnceLock<Option<Package>> = OnceLock::new();
 
-#[cfg(all(test, not(all(feature = "update-preview", debug_assertions))))]
-thread_local! {
-    static TEST_STATUS: std::cell::Cell<Option<Status>> = const { std::cell::Cell::new(None) };
-}
-
-fn publish_atomics(state: &WatcherState) {
-    STATUS.store(state.status as u8, Ordering::Release);
-    SHOW_TOAST.store(state.should_show_toast(), Ordering::Release);
-}
-
-fn shared() -> &'static Mutex<Shared> {
-    SHARED.get_or_init(|| {
-        Mutex::new(Shared {
-            state: WatcherState::default(),
-            nudge: None,
-            last_nudge: None,
-        })
-    })
-}
-
-fn lock_shared(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
-    shared
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn lock() -> std::sync::MutexGuard<'static, Shared> {
-    lock_shared(shared())
-}
-
-fn installation() -> Option<&'static Installation> {
-    INSTALLATION
+fn package() -> Option<&'static Package> {
+    PACKAGE
         .get_or_init(|| {
-            let exe = std::env::current_exe().ok()?;
-            let (manager, prefix, executable) = classify_executable(&exe)?;
+            let (manager, prefix) = classify_executable(&std::env::current_exe().ok()?)?;
             let running = fs::metadata("/proc/self/exe").ok()?;
-            let running_exe = (running.dev(), running.ino());
-            let initial_tree =
-                read_tree_fingerprint(&prefix, ROOT_UID).filter(|fp| fp.executable == running_exe);
-            Some(Installation {
-                manager,
-                prefix,
-                executable,
-                baseline: Baseline {
-                    running_exe,
-                    initial_tree,
-                },
-            })
+            let mut package = Package::new(manager, prefix.into(), ROOT_UID);
+            package.baseline = package
+                .fingerprint()
+                .filter(|[exe, ..]| (exe.0, exe.1) == (running.dev(), running.ino()));
+            Some(package)
         })
         .as_ref()
 }
 
+impl Package {
+    fn new(manager: &'static str, prefix: PathBuf, uid: u32) -> Self {
+        Self {
+            manager,
+            prefix,
+            uid,
+            baseline: None,
+            watcher: Mutex::default(),
+            thread: OnceLock::new(),
+        }
+    }
+
+    fn watcher(&self) -> MutexGuard<'_, Watcher> {
+        self.watcher.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn executable(&self) -> PathBuf {
+        self.prefix.join("bin/elaris")
+    }
+
+    /// Identifies the build on disk, or `None` when any part is missing or unsafe to run.
+    fn fingerprint(&self) -> Option<Fingerprint> {
+        stamp(&self.prefix, self.uid, true, 0o555)?;
+        stamp(&self.prefix.join("share"), self.uid, true, 0o555)?;
+        let mut found = Fingerprint::default();
+        for (slot, (path, is_dir, mode)) in found.iter_mut().zip(TRACKED) {
+            *slot = stamp(&self.prefix.join(path), self.uid, is_dir, mode)?;
+        }
+        Some(found)
+    }
+
+    /// A complete build on disk other than the running one.
+    fn inspect(&self) -> Option<Fingerprint> {
+        let found = self.fingerprint()?;
+        let complete = || {
+            ["bin", "lib", "libexec", "share/Lagom"]
+                .iter()
+                .all(|path| scan(&self.prefix.join(path)) == Some(true))
+        };
+        (self.baseline != Some(found) && complete()).then_some(found)
+    }
+
+    fn check(&self) {
+        let found = self.inspect();
+        let changed = self.watcher().observe(found);
+        if changed {
+            crate::engine::wake_all_windows();
+        }
+    }
+
+    fn watch(&self) {
+        loop {
+            let settling = self.watcher().pending.is_some();
+            if settling {
+                // Not cut short by a nudge, so that the package manager gets the whole interval.
+                thread::sleep(SETTLE_INTERVAL);
+            } else {
+                thread::park_timeout(POLL_INTERVAL);
+            }
+            self.check();
+        }
+    }
+
+    fn nudge(&self) {
+        if let Some(Some(thread)) = self.thread.get() {
+            thread.unpark();
+        }
+    }
+
+    /// Begins a restart, or approves the one begun, while the confirmed build is intact on disk.
+    fn advance_restart(&self, approving: bool) -> RestartCheck {
+        let found = self.inspect();
+        let installed = self.executable().exists();
+        let outcome = {
+            let mut watcher = self.watcher();
+            if watcher.restarting != approving || watcher.confirmed.is_none() {
+                return RestartCheck::Unavailable;
+            }
+            let ready = found == watcher.confirmed && watcher.pending.is_none();
+            watcher.restarting = ready;
+            watcher.approved = ready && approving;
+            if ready {
+                RestartCheck::Ready
+            } else if installed {
+                RestartCheck::Updating
+            } else {
+                watcher.observe(None);
+                RestartCheck::Unavailable
+            }
+        };
+        if outcome == RestartCheck::Updating {
+            self.nudge();
+        }
+        crate::engine::wake_all_windows();
+        outcome
+    }
+
+    fn cancel_restart(&self) {
+        let cancelled = {
+            let mut watcher = self.watcher();
+            watcher.approved = false;
+            std::mem::take(&mut watcher.restarting)
+        };
+        if cancelled {
+            crate::engine::wake_all_windows();
+        }
+    }
+}
+
 /// Captures the running native package installation before an upgrade can unlink `/proc/self/exe`.
 pub(crate) fn capture_installation() {
-    let _ = installation();
+    package();
 }
 
 /// The native Linux package manager that owns this installation, if any.
 pub(crate) fn package_manager() -> Option<&'static str> {
-    installation().map(|installation| installation.manager)
+    package().map(|package| package.manager)
 }
 
 /// Starts the background check on native APT/DNF installations.
 pub(crate) fn start() {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    STARTED.get_or_init(|| {
-        let Some(installation) = installation().cloned() else {
-            return;
-        };
-        let (send, receive) = mpsc::sync_channel(1);
-        lock().nudge = Some(send);
-        if let Err(error) = std::thread::Builder::new()
+    let Some(package) = package() else {
+        return;
+    };
+    package.thread.get_or_init(|| {
+        thread::Builder::new()
             .name("elaris-package-watch".to_owned())
-            .spawn(move || {
-                watch_loop_with(
-                    shared(),
-                    installation,
-                    receive,
-                    ROOT_UID,
-                    POLL_INTERVAL,
-                    SETTLE_INTERVAL,
-                    true,
-                )
+            .spawn(move || package.watch())
+            .map(|handle| handle.thread().clone())
+            .inspect_err(|error| {
+                elaris_core::log::warn!(
+                    "platform",
+                    "could not start Linux package update watcher: {error}"
+                );
             })
-        {
-            elaris_core::log::warn!(
-                "platform",
-                "could not start Linux package update watcher: {error}"
-            );
-            lock().nudge = None;
-        }
+            .ok()
     });
 }
 
-/// Requests an immediate check when a window regains focus, rate-limited to avoid busy work.
+/// Checks without waiting for the next poll, as when a window regains focus.
 pub(crate) fn nudge() {
-    if installation().is_none() {
-        return;
-    }
-    let mut shared = lock();
-    if shared.nudge.is_none() {
-        return;
-    }
-    let now = Instant::now();
-    if shared
-        .last_nudge
-        .is_some_and(|previous| now.saturating_duration_since(previous) < NUDGE_COOLDOWN)
-    {
-        return;
-    }
-    shared.last_nudge = Some(now);
-    if let Some(sender) = shared.nudge.as_ref() {
-        let _ = sender.try_send(());
+    if let Some(package) = package() {
+        package.nudge();
     }
 }
 
-fn force_nudge_shared(shared: &Mutex<Shared>) {
-    if let Some(sender) = lock_shared(shared).nudge.as_ref() {
-        let _ = sender.try_send(());
-    }
+#[cfg(test)]
+thread_local! {
+    static TEST_STATUS: std::cell::Cell<Option<Status>> = const { std::cell::Cell::new(None) };
 }
 
-pub(crate) fn status() -> Status {
-    #[cfg(all(test, not(all(feature = "update-preview", debug_assertions))))]
-    if let Some(status) = TEST_STATUS.get() {
-        return status;
-    }
-    Status::from_u8(STATUS.load(Ordering::Acquire))
-}
-
-#[cfg(all(test, not(all(feature = "update-preview", debug_assertions))))]
+#[cfg(test)]
 pub(crate) fn with_test_status<T>(status: Status, run: impl FnOnce() -> T) -> T {
     struct Reset(Option<Status>);
     impl Drop for Reset {
@@ -359,198 +289,68 @@ pub(crate) fn with_test_status<T>(status: Status, run: impl FnOnce() -> T) -> T 
     run()
 }
 
-pub(crate) fn revision() -> u64 {
-    REVISION.load(Ordering::Acquire)
+pub(crate) fn status() -> Status {
+    #[cfg(test)]
+    if let Some(status) = TEST_STATUS.get() {
+        return status;
+    }
+    package().map_or(Status::Idle, |package| package.watcher().status())
 }
 
 pub(crate) fn should_show_toast() -> bool {
-    SHOW_TOAST.load(Ordering::Acquire)
+    status() == Status::RestartRequired
+        && !package().is_some_and(|package| package.watcher().dismissed)
 }
 
+/// Hides the notice in every window until another upgrade arrives.
 pub(crate) fn dismiss_toast() {
-    let changed = {
-        let mut shared = lock();
-        let changed = shared.state.dismiss_toast();
-        publish_atomics(&shared.state);
-        changed
-    };
-    if changed {
-        wake();
+    if let Some(package) = package() {
+        package.watcher().dismissed = true;
+        crate::engine::wake_all_windows();
     }
 }
 
-/// Revalidates that the confirmed package replacement is still intact on disk before quitting.
-pub(crate) fn prepare_restart() -> RestartCheck {
-    let Some(installation) = installation() else {
-        return RestartCheck::Unavailable;
-    };
-    prepare_restart_with(shared(), installation, ROOT_UID, true)
+/// Holds the confirmed build for a restart if it is still intact on disk.
+pub(crate) fn begin_restart() -> RestartCheck {
+    package().map_or(RestartCheck::Unavailable, |package| {
+        package.advance_restart(false)
+    })
 }
 
-fn prepare_restart_with(
-    shared: &Mutex<Shared>,
-    installation: &Installation,
-    expected_uid: u32,
-    publish: bool,
-) -> RestartCheck {
-    // Release the lock before branching; when `Updating` is returned here, `pending` is already
-    // populated and the watcher is in its settle window.
-    let target = lock_shared(shared).state.restart_target();
-    let expected = match target {
-        Ok(expected) => expected,
-        Err(other) => return other,
-    };
-    let candidate = inspect_candidate(&installation.prefix, &installation.baseline, expected_uid);
-    match evaluate_restart_candidate(expected, candidate, installation.executable.exists()) {
-        RestartCheck::Ready => RestartCheck::Ready,
-        RestartCheck::Updating => {
-            force_nudge_shared(shared);
-            RestartCheck::Updating
-        }
-        RestartCheck::Unavailable => {
-            let changed = {
-                let mut guard = lock_shared(shared);
-                let (changed, _) = guard.state.apply(candidate);
-                if publish {
-                    publish_atomics(&guard.state);
-                }
-                changed
-            };
-            if publish && changed {
-                wake();
-            }
-            RestartCheck::Unavailable
-        }
-    }
-}
-
-fn evaluate_restart_candidate(
-    expected: TreeFingerprint,
-    candidate: Candidate,
-    executable_present: bool,
-) -> RestartCheck {
-    match candidate {
-        Candidate::Changed(found) if found == expected => RestartCheck::Ready,
-        // A newer package appeared on disk or is mid-unpack; let the watcher settle it first.
-        Candidate::Changed(_) => RestartCheck::Updating,
-        Candidate::Unavailable if executable_present => RestartCheck::Updating,
-        Candidate::Unchanged | Candidate::Unavailable => RestartCheck::Unavailable,
-    }
-}
-
-pub(crate) fn begin_restart() -> bool {
-    let started = {
-        let mut shared = lock();
-        let started = shared.state.begin_restart();
-        publish_atomics(&shared.state);
-        started
-    };
-    if started {
-        wake();
-    }
-    started
-}
-
-/// Re-checks the confirmed build on disk before authorizing `tx.quit()`, so a replacement that
-/// begins while pages handle `beforeunload` cancels shutdown instead of exiting without relaunch.
+/// Checks again before the last window quits, so that a replacement that began while pages handled
+/// `beforeunload` cancels the restart instead of exiting without a relaunch.
 pub(crate) fn approve_restart() -> RestartCheck {
-    let Some(installation) = installation() else {
-        return RestartCheck::Unavailable;
-    };
-    approve_restart_with(shared(), installation, ROOT_UID, true)
-}
-
-fn approve_restart_with(
-    shared: &Mutex<Shared>,
-    installation: &Installation,
-    expected_uid: u32,
-    publish: bool,
-) -> RestartCheck {
-    let expected = {
-        let guard = lock_shared(shared);
-        if guard.state.status != Status::Restarting {
-            return RestartCheck::Unavailable;
-        }
-        match guard.state.confirmed {
-            Some(confirmed) => confirmed,
-            None => return RestartCheck::Unavailable,
-        }
-    };
-    let candidate = inspect_candidate(&installation.prefix, &installation.baseline, expected_uid);
-    let outcome = evaluate_restart_candidate(expected, candidate, installation.executable.exists());
-    let mut should_wake = false;
-    let result = {
-        let mut guard = lock_shared(shared);
-        match outcome {
-            RestartCheck::Ready
-                if guard.state.status == Status::Restarting
-                    && guard.state.confirmed == Some(expected) =>
-            {
-                if guard.state.approve_restart() {
-                    RestartCheck::Ready
-                } else {
-                    RestartCheck::Unavailable
-                }
-            }
-            RestartCheck::Updating => {
-                should_wake = guard.state.cancel_restart();
-                if publish {
-                    publish_atomics(&guard.state);
-                }
-                RestartCheck::Updating
-            }
-            _ => {
-                let cancelled = guard.state.cancel_restart();
-                let (applied, _) = guard.state.apply(candidate);
-                if publish {
-                    publish_atomics(&guard.state);
-                }
-                should_wake = cancelled || applied;
-                RestartCheck::Unavailable
-            }
-        }
-    };
-    if publish && should_wake {
-        wake();
-    }
-    if result == RestartCheck::Updating {
-        force_nudge_shared(shared);
-    }
-    result
+    package().map_or(RestartCheck::Unavailable, |package| {
+        package.advance_restart(true)
+    })
 }
 
 pub(crate) fn cancel_restart() {
-    let changed = {
-        let mut shared = lock();
-        let changed = shared.state.cancel_restart();
-        publish_atomics(&shared.state);
-        changed
-    };
-    if changed {
-        wake();
+    if let Some(package) = package() {
+        package.cancel_restart();
     }
 }
 
-/// Replaces this process with the confirmed package binary after engine shutdown.
-///
-/// The final disk inspection is a best-effort consistency check before `exec()` rather than an
-/// atomic OS transaction lock against concurrent package manager writes.
+/// Replaces this process with the approved package binary after engine shutdown.
 pub(crate) fn finish() {
-    let Some(expected) = lock().state.take_approved() else {
+    let Some(package) = package() else {
         return;
     };
-    let Some(installation) = installation() else {
-        return;
+    let expected = {
+        let watcher = package.watcher();
+        if !watcher.approved {
+            return;
+        }
+        watcher.confirmed
     };
-    let candidate = inspect_candidate(&installation.prefix, &installation.baseline, ROOT_UID);
-    if candidate != Candidate::Changed(expected) {
+    if package.inspect() != expected {
         elaris_core::log::error!(
             "lifecycle",
             "package update relaunch aborted: installed package changed or became unavailable"
         );
         return;
     }
-    let error = relaunch_command(&installation.executable).exec();
+    let error = relaunch_command(&package.executable()).exec();
     elaris_core::log::error!("lifecycle", "package update relaunch failed: {error}");
 }
 
@@ -561,93 +361,36 @@ fn relaunch_command(executable: &Path) -> Command {
     command
 }
 
-fn wake() {
-    REVISION.fetch_add(1, Ordering::Release);
-    crate::engine::wake_all_windows();
-}
-
-fn watch_loop_with(
-    shared: &Mutex<Shared>,
-    installation: Installation,
-    receive: mpsc::Receiver<()>,
-    expected_uid: u32,
-    poll_interval: Duration,
-    settle_interval: Duration,
-    publish: bool,
-) {
-    let mut settling = false;
-    loop {
-        if settling {
-            // Keep the full settle window even if a window-focus nudge arrives in the meantime.
-            let deadline = Instant::now() + settle_interval;
-            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-                match receive.recv_timeout(remaining) {
-                    Ok(()) => continue,
-                    Err(mpsc::RecvTimeoutError::Timeout) => break,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                }
-            }
-        } else {
-            match receive.recv_timeout(poll_interval) {
-                Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            }
-        }
-        let candidate =
-            inspect_candidate(&installation.prefix, &installation.baseline, expected_uid);
-        let (changed, needs_settle) = {
-            let mut guard = lock_shared(shared);
-            let result = guard.state.apply(candidate);
-            if publish {
-                publish_atomics(&guard.state);
-            }
-            result
-        };
-        settling = needs_settle;
-        if publish && changed {
-            wake();
-        }
-    }
-}
-
-fn classify_executable(path: &Path) -> Option<(&'static str, PathBuf, PathBuf)> {
-    let raw = path.to_str()?;
-    let normalized = raw.strip_suffix(DELETED_SUFFIX).unwrap_or(raw);
-    match normalized {
-        "/usr/lib/elaris/bin/elaris" => Some((
-            "APT",
-            PathBuf::from("/usr/lib/elaris"),
-            PathBuf::from("/usr/lib/elaris/bin/elaris"),
-        )),
-        "/usr/lib64/elaris/bin/elaris" => Some((
-            "DNF",
-            PathBuf::from("/usr/lib64/elaris"),
-            PathBuf::from("/usr/lib64/elaris/bin/elaris"),
-        )),
+/// The package manager and prefix of a native installation's executable.
+fn classify_executable(path: &Path) -> Option<(&'static str, &'static str)> {
+    let path = path.to_str()?;
+    // Linux marks the path of an executable that was already replaced.
+    match path.strip_suffix(" (deleted)").unwrap_or(path) {
+        "/usr/lib/elaris/bin/elaris" => Some(("APT", "/usr/lib/elaris")),
+        "/usr/lib64/elaris/bin/elaris" => Some(("DNF", "/usr/lib64/elaris")),
         _ => None,
     }
 }
 
-fn valid_dir(path: &Path, expected_uid: u32) -> Option<Metadata> {
+/// Reads an entry that is no symlink, belongs to `uid`, has all of `mode` and that nobody else can
+/// write or run with raised privileges.
+fn stamp(path: &Path, uid: u32, is_dir: bool, mode: u32) -> Option<Stamp> {
     let meta = fs::symlink_metadata(path).ok()?;
-    let mode = meta.mode();
-    if !meta.is_dir() || meta.uid() != expected_uid || mode & 0o7022 != 0 || mode & 0o555 != 0o555 {
-        return None;
-    }
-    Some(meta)
-}
-
-fn valid_file(path: &Path, expected_uid: u32, required_mode: u32) -> Option<Metadata> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    let mode = meta.mode();
-    if !meta.is_file()
-        || meta.uid() != expected_uid
-        || mode & 0o7022 != 0
-        || mode & required_mode != required_mode
-    {
-        return None;
-    }
-    Some(meta)
+    let kind = if is_dir {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    };
+    let safe = meta.uid() == uid && meta.mode() & (0o7022 | mode) == mode;
+    (kind && safe).then(|| {
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+        )
+    })
 }
 
 fn is_package_temp_name(name: &str) -> bool {
@@ -660,90 +403,17 @@ fn is_package_temp_name(name: &str) -> bool {
     })
 }
 
-/// Verifies `directory` contains at least one non-directory entry and no dpkg/RPM temporary files
-/// up to `depth` nested subdirectories.
-fn tree_clean_and_non_empty(directory: &Path, depth: usize) -> bool {
-    scan_dir_clean(directory, depth) == Some(true)
-}
-
-/// Returns `None` if reading fails or any dpkg/RPM temporary file is found, otherwise `Some(has_file)`.
-fn scan_dir_clean(directory: &Path, depth: usize) -> Option<bool> {
-    let entries = fs::read_dir(directory).ok()?;
-    let mut saw_file = false;
-    for entry in entries {
+/// Whether `directory` holds any file, or `None` if it can't be read or is still being unpacked.
+fn scan(directory: &Path) -> Option<bool> {
+    let mut has_file = false;
+    for entry in fs::read_dir(directory).ok()? {
         let entry = entry.ok()?;
         if entry.file_name().to_str().is_some_and(is_package_temp_name) {
             return None;
         }
-        let kind = entry.file_type().ok()?;
-        if kind.is_dir() {
-            if depth > 0 {
-                saw_file |= scan_dir_clean(&entry.path(), depth - 1)?;
-            }
-        } else {
-            saw_file = true;
-        }
+        has_file |= !entry.file_type().ok()?.is_dir() || scan(&entry.path())?;
     }
-    Some(saw_file)
-}
-
-fn read_tree_fingerprint(prefix: &Path, expected_uid: u32) -> Option<TreeFingerprint> {
-    valid_dir(prefix, expected_uid)?;
-    let bin_dir = prefix.join("bin");
-    let lib_dir = prefix.join("lib");
-    let libexec_dir = prefix.join("libexec");
-    let share_dir = prefix.join("share");
-    let lagom_dir = share_dir.join("Lagom");
-
-    let bin_meta = valid_dir(&bin_dir, expected_uid)?;
-    let lib_meta = valid_dir(&lib_dir, expected_uid)?;
-    let libexec_meta = valid_dir(&libexec_dir, expected_uid)?;
-    valid_dir(&share_dir, expected_uid)?;
-    let lagom_meta = valid_dir(&lagom_dir, expected_uid)?;
-
-    let exe_meta = valid_file(&bin_dir.join("elaris"), expected_uid, 0o555)?;
-    let bridge_meta = valid_file(&lib_dir.join("libelaris_ladybird.so"), expected_uid, 0o444)?;
-    valid_file(&libexec_dir.join("ladybird-render"), expected_uid, 0o555)?;
-    valid_file(&libexec_dir.join("ladybird-media"), expected_uid, 0o555)?;
-
-    Some(TreeFingerprint {
-        executable: (exe_meta.dev(), exe_meta.ino()),
-        executable_size: exe_meta.len(),
-        executable_mtime: (exe_meta.mtime(), exe_meta.mtime_nsec()),
-        bridge: (bridge_meta.dev(), bridge_meta.ino()),
-        bridge_size: bridge_meta.len(),
-        bridge_mtime: (bridge_meta.mtime(), bridge_meta.mtime_nsec()),
-        dir_mtimes: [
-            (bin_meta.mtime(), bin_meta.mtime_nsec()),
-            (lib_meta.mtime(), lib_meta.mtime_nsec()),
-            (libexec_meta.mtime(), libexec_meta.mtime_nsec()),
-            (lagom_meta.mtime(), lagom_meta.mtime_nsec()),
-        ],
-    })
-}
-
-fn inspect_candidate(prefix: &Path, baseline: &Baseline, expected_uid: u32) -> Candidate {
-    let Some(fingerprint) = read_tree_fingerprint(prefix, expected_uid) else {
-        return Candidate::Unavailable;
-    };
-
-    if fingerprint.executable == baseline.running_exe
-        && baseline
-            .initial_tree
-            .is_some_and(|initial| initial == fingerprint)
-    {
-        return Candidate::Unchanged;
-    }
-
-    if !tree_clean_and_non_empty(&prefix.join("bin"), 0)
-        || !tree_clean_and_non_empty(&prefix.join("lib"), 1)
-        || !tree_clean_and_non_empty(&prefix.join("libexec"), 0)
-        || !tree_clean_and_non_empty(&prefix.join("share/Lagom"), 6)
-    {
-        return Candidate::Unavailable;
-    }
-
-    Candidate::Changed(fingerprint)
+    Some(has_file)
 }
 
 #[cfg(test)]
@@ -760,7 +430,7 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    fn make_prefix() -> (tempfile::TempDir, Baseline) {
+    fn make_package() -> (tempfile::TempDir, Package) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
@@ -789,15 +459,10 @@ mod tests {
             b"<p>ok</p>",
             0o644,
         );
-        let uid = current_uid();
-        let initial_tree = read_tree_fingerprint(root, uid).expect("valid initial tree");
-        (
-            dir,
-            Baseline {
-                running_exe: initial_tree.executable,
-                initial_tree: Some(initial_tree),
-            },
-        )
+        let mut package = Package::new("APT", root.to_path_buf(), current_uid());
+        package.baseline = package.fingerprint();
+        assert!(package.baseline.is_some(), "valid initial tree");
+        (dir, package)
     }
 
     fn replace_file(path: &Path, content: &[u8], mode: u32) {
@@ -842,14 +507,10 @@ mod tests {
 
     #[test]
     fn detects_binary_and_library_replacements_and_rejects_partial_or_unsafe_trees() {
-        let uid = current_uid();
-        let (dir, baseline) = make_prefix();
+        let (dir, mut package) = make_package();
         let root = dir.path();
 
-        assert_eq!(
-            inspect_candidate(root, &baseline, uid),
-            Candidate::Unchanged
-        );
+        assert_eq!(package.inspect(), None);
 
         // Replacing only the bridge library without touching bin/elaris is still detected.
         replace_file(
@@ -857,16 +518,10 @@ mod tests {
             b"new-bridge",
             0o644,
         );
-        assert!(matches!(
-            inspect_candidate(root, &baseline, uid),
-            Candidate::Changed(_)
-        ));
+        assert!(package.inspect().is_some());
 
         replace_file(&root.join("bin/elaris"), b"new-binary", 0o755);
-        assert!(matches!(
-            inspect_candidate(root, &baseline, uid),
-            Candidate::Changed(_)
-        ));
+        assert!(package.inspect().is_some());
 
         // Temp files in lib/, libexec/, or nested inside share/Lagom/ hold off detection.
         for temp in [
@@ -877,8 +532,8 @@ mod tests {
             let path = root.join(temp);
             write_file(&path, b"partial", 0o644);
             assert_eq!(
-                inspect_candidate(root, &baseline, uid),
-                Candidate::Unavailable,
+                package.inspect(),
+                None,
                 "expected temp entry {temp} to block detection"
             );
             fs::remove_file(&path).unwrap();
@@ -888,10 +543,7 @@ mod tests {
         // actual resource files exist, while removing all resource files does fail closed.
         let empty_subdir = root.join("share/Lagom/empty-dir");
         fs::create_dir(&empty_subdir).unwrap();
-        assert!(matches!(
-            inspect_candidate(root, &baseline, uid),
-            Candidate::Changed(_)
-        ));
+        assert!(package.inspect().is_some());
         fs::remove_dir(&empty_subdir).unwrap();
 
         // Missing required helpers, bridge library, or empty resource directory fail closed.
@@ -904,8 +556,8 @@ mod tests {
             let path = root.join(required.0);
             fs::remove_file(&path).unwrap();
             assert_eq!(
-                inspect_candidate(root, &baseline, uid),
-                Candidate::Unavailable,
+                package.inspect(),
+                None,
                 "expected missing {} to fail closed",
                 required.0
             );
@@ -921,8 +573,8 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                inspect_candidate(root, &baseline, uid),
-                Candidate::Unavailable,
+                package.inspect(),
+                None,
                 "expected mode {bad_mode:o} to be rejected"
             );
         }
@@ -933,101 +585,46 @@ mod tests {
         write_file(&target, b"other", 0o755);
         fs::remove_file(root.join("bin/elaris")).unwrap();
         symlink(&target, root.join("bin/elaris")).unwrap();
-        assert_eq!(
-            inspect_candidate(root, &baseline, uid),
-            Candidate::Unavailable
-        );
+        assert_eq!(package.inspect(), None);
 
         // Wrong owner uid is rejected.
         fs::remove_file(root.join("bin/elaris")).unwrap();
         replace_file(&root.join("bin/elaris"), b"new-binary-2", 0o755);
-        assert_eq!(
-            inspect_candidate(root, &baseline, uid.wrapping_add(1)),
-            Candidate::Unavailable
-        );
-        assert!(matches!(
-            inspect_candidate(root, &baseline, uid),
-            Candidate::Changed(_)
-        ));
+        package.uid = package.uid.wrapping_add(1);
+        assert_eq!(package.inspect(), None);
+        package.uid = current_uid();
+        assert!(package.inspect().is_some());
     }
 
     #[test]
-    fn watcher_pins_restart_approval_to_confirmed_fingerprint_and_rejects_unsettled_upgrades() {
-        let fp1 = TreeFingerprint {
-            executable: (1, 100),
-            executable_size: 10,
-            executable_mtime: (1, 0),
-            bridge: (1, 101),
-            bridge_size: 10,
-            bridge_mtime: (1, 0),
-            dir_mtimes: [(1, 0); 4],
-        };
-        let fp2 = TreeFingerprint {
-            executable: (1, 200),
-            executable_size: 20,
-            executable_mtime: (2, 0),
-            bridge: (1, 201),
-            bridge_size: 20,
-            bridge_mtime: (2, 0),
-            dir_mtimes: [(2, 0); 4],
-        };
-        let mut watcher = WatcherState::default();
+    fn watcher_waits_for_each_upgrade_to_settle() {
+        let first = Some([(1, 100, 10, 1, 0); TRACKED.len()]);
+        let second = Some([(1, 200, 20, 2, 0); TRACKED.len()]);
+        let mut watcher = Watcher::default();
 
-        // First sighting schedules settle without notifying yet.
-        assert_eq!(watcher.apply(Candidate::Changed(fp1)), (false, true));
-        assert_eq!(watcher.status, Status::Idle);
-        assert_eq!(watcher.restart_target(), Err(RestartCheck::Unavailable));
+        // One sighting says nothing yet; a second identical one confirms it.
+        assert!(!watcher.observe(first));
+        assert_eq!(watcher.status(), Status::Idle);
+        assert!(watcher.observe(first));
+        assert_eq!(watcher.status(), Status::RestartRequired);
 
-        // Second identical reading confirms and shows the toast.
-        assert_eq!(watcher.apply(Candidate::Changed(fp1)), (true, false));
-        assert_eq!(watcher.status, Status::RestartRequired);
-        assert!(watcher.should_show_toast());
-        assert_eq!(watcher.restart_target(), Ok(fp1));
+        // A later upgrade settles the same way and brings a dismissed notice back.
+        watcher.dismissed = true;
+        assert!(!watcher.observe(second));
+        assert_eq!(watcher.confirmed, first);
+        assert!(watcher.observe(second));
+        assert_eq!(watcher.confirmed, second);
+        assert!(!watcher.dismissed);
 
-        // A second upgrade seen once holds off restart until it settles.
-        assert_eq!(watcher.apply(Candidate::Changed(fp2)), (false, true));
-        assert_eq!(watcher.restart_target(), Err(RestartCheck::Updating));
-        assert!(!watcher.begin_restart());
+        // Nothing found on disk changes a restart under way.
+        watcher.restarting = true;
+        assert!(!watcher.observe(None));
+        assert_eq!(watcher.status(), Status::Restarting);
 
-        // Evaluating a changed or mid-unpack disk state also reports Updating rather than Ready.
-        assert_eq!(
-            evaluate_restart_candidate(fp1, Candidate::Changed(fp2), true),
-            RestartCheck::Updating
-        );
-        assert_eq!(
-            evaluate_restart_candidate(fp1, Candidate::Unavailable, true),
-            RestartCheck::Updating
-        );
-        assert_eq!(
-            evaluate_restart_candidate(fp1, Candidate::Unavailable, false),
-            RestartCheck::Unavailable
-        );
-
-        // Once fp2 settles, restart targets fp2 and approval carries fp2 specifically.
-        assert_eq!(watcher.apply(Candidate::Changed(fp2)), (false, false));
-        assert_eq!(watcher.restart_target(), Ok(fp2));
-        assert!(watcher.dismiss_toast());
-        assert!(!watcher.should_show_toast());
-
-        assert!(watcher.begin_restart());
-        assert_eq!(watcher.status, Status::Restarting);
-        assert!(watcher.approve_restart());
-        assert!(watcher.cancel_restart());
-        assert_eq!(watcher.status, Status::RestartRequired);
-        assert_eq!(watcher.take_approved(), None);
-
-        assert!(watcher.begin_restart());
-        assert!(watcher.approve_restart());
-        assert_eq!(watcher.take_approved(), Some(fp2));
-
-        // Uninstalling clears RestartRequired; rolling back to baseline clears it too.
-        watcher.status = Status::RestartRequired;
-        assert_eq!(watcher.apply(Candidate::Unavailable), (true, false));
-        assert_eq!(watcher.status, Status::Idle);
-        assert_eq!(watcher.apply(Candidate::Changed(fp1)), (false, true));
-        assert_eq!(watcher.apply(Candidate::Changed(fp1)), (true, false));
-        assert_eq!(watcher.apply(Candidate::Unchanged), (true, false));
-        assert_eq!(watcher.status, Status::Idle);
+        // Uninstalling or rolling back clears the notice.
+        watcher.restarting = false;
+        assert!(watcher.observe(None));
+        assert_eq!(watcher.status(), Status::Idle);
     }
 
     #[test]
@@ -1053,125 +650,53 @@ mod tests {
     }
 
     #[test]
-    fn prepare_restart_returns_updating_without_deadlock_while_second_upgrade_settles() {
-        let uid = current_uid();
-        let (dir, baseline) = make_prefix();
-        let root = dir.path().to_path_buf();
-        let installation = Installation {
-            manager: "APT",
-            prefix: root.clone(),
-            executable: root.join("bin/elaris"),
-            baseline,
-        };
-        let shared = std::sync::Arc::new(Mutex::new(Shared {
-            state: WatcherState::default(),
-            nudge: None,
-            last_nudge: None,
-        }));
-        let (send, receive) = mpsc::sync_channel(1);
-        lock_shared(&shared).nudge = Some(send);
+    fn restart_waits_for_a_second_upgrade_to_settle() {
+        let (dir, package) = make_package();
+        let executable = dir.path().join("bin/elaris");
+        assert_eq!(package.advance_restart(false), RestartCheck::Unavailable);
 
-        let watcher_shared = std::sync::Arc::clone(&shared);
-        let watcher_install = installation.clone();
-        let handle = std::thread::spawn(move || {
-            watch_loop_with(
-                &watcher_shared,
-                watcher_install,
-                receive,
-                uid,
-                Duration::from_millis(15),
-                Duration::from_millis(120),
-                false,
-            );
-        });
+        replace_file(&executable, b"upgrade-1", 0o755);
+        package.check();
+        assert_eq!(package.advance_restart(false), RestartCheck::Unavailable);
+        package.check();
+        assert_eq!(package.advance_restart(false), RestartCheck::Ready);
+        assert_eq!(package.watcher().status(), Status::Restarting);
+        package.cancel_restart();
+        assert_eq!(package.watcher().status(), Status::RestartRequired);
 
-        replace_file(&root.join("bin/elaris"), b"upgrade-1", 0o755);
-        force_nudge_shared(&shared);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while lock_shared(&shared).state.status != Status::RestartRequired {
-            assert!(Instant::now() < deadline, "first upgrade never confirmed");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(
-            prepare_restart_with(&shared, &installation, uid, false),
-            RestartCheck::Ready
-        );
+        // Newer files hold the restart off before and after the watcher first sees them.
+        replace_file(&executable, b"upgrade-2-longer", 0o755);
+        assert_eq!(package.advance_restart(false), RestartCheck::Updating);
+        package.check();
+        assert_eq!(package.advance_restart(false), RestartCheck::Updating);
+        package.check();
+        assert_eq!(package.advance_restart(false), RestartCheck::Ready);
+        assert_eq!(package.advance_restart(true), RestartCheck::Ready);
+        assert!(package.watcher().approved);
+        package.cancel_restart();
+        assert!(!package.watcher().approved);
 
-        // Start a second replacement and wait until the watcher records it as `pending`.
-        replace_file(&root.join("bin/elaris"), b"upgrade-2-longer", 0o755);
-        force_nudge_shared(&shared);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while lock_shared(&shared).state.pending.is_none() {
-            assert!(Instant::now() < deadline, "second upgrade never seen");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        // Regression test: `prepare_restart_with` must return `Updating` immediately without
-        // re-locking `shared` inside the `match` guard scope.
-        let (done_tx, done_rx) = mpsc::channel();
-        let check_shared = std::sync::Arc::clone(&shared);
-        let check_install = installation.clone();
-        std::thread::spawn(move || {
-            let outcome = prepare_restart_with(&check_shared, &check_install, uid, false);
-            let _ = done_tx.send(outcome);
-        });
-        assert_eq!(
-            done_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("prepare_restart_with deadlocked"),
-            RestartCheck::Updating
-        );
-
-        // Once the second upgrade settles, `prepare_restart_with` returns `Ready` for it.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while lock_shared(&shared).state.pending.is_some() {
-            assert!(Instant::now() < deadline, "second upgrade never settled");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(
-            prepare_restart_with(&shared, &installation, uid, false),
-            RestartCheck::Ready
-        );
-
-        lock_shared(&shared).nudge = None;
-        handle.join().unwrap();
+        // A package mid-unpack may still arrive, but an uninstalled one has nothing to start.
+        fs::remove_file(dir.path().join("libexec/ladybird-media")).unwrap();
+        assert_eq!(package.advance_restart(false), RestartCheck::Updating);
+        fs::remove_file(&executable).unwrap();
+        assert_eq!(package.advance_restart(false), RestartCheck::Unavailable);
+        assert_eq!(package.watcher().status(), Status::Idle);
     }
 
     #[test]
-    fn approve_restart_cancels_when_package_changes_during_beforeunload() {
-        let uid = current_uid();
-        let (dir, baseline) = make_prefix();
-        let root = dir.path().to_path_buf();
-        let installation = Installation {
-            manager: "APT",
-            prefix: root.clone(),
-            executable: root.join("bin/elaris"),
-            baseline,
-        };
-        let (send, _receive) = mpsc::sync_channel(1);
-        let shared = Mutex::new(Shared {
-            state: WatcherState::default(),
-            nudge: Some(send),
-            last_nudge: None,
-        });
-
-        replace_file(&root.join("bin/elaris"), b"upgrade-1", 0o755);
-        let fp1 = inspect_candidate(&root, &installation.baseline, uid);
-        {
-            let mut guard = lock_shared(&shared);
-            guard.state.apply(fp1);
-            guard.state.apply(fp1);
-            assert!(guard.state.begin_restart());
-        }
+    fn approval_cancels_when_the_package_changes_during_beforeunload() {
+        let (dir, package) = make_package();
+        let executable = dir.path().join("bin/elaris");
+        replace_file(&executable, b"upgrade-1", 0o755);
+        package.check();
+        package.check();
+        assert_eq!(package.advance_restart(false), RestartCheck::Ready);
 
         // Another package write lands while a page is handling beforeunload.
-        replace_file(&root.join("bin/elaris"), b"upgrade-2-during-close", 0o755);
-        assert_eq!(
-            approve_restart_with(&shared, &installation, uid, false),
-            RestartCheck::Updating
-        );
-        let guard = lock_shared(&shared);
-        assert_eq!(guard.state.status, Status::RestartRequired);
-        assert_eq!(guard.state.approved, None);
+        replace_file(&executable, b"upgrade-2-during-close", 0o755);
+        assert_eq!(package.advance_restart(true), RestartCheck::Updating);
+        assert_eq!(package.watcher().status(), Status::RestartRequired);
+        assert!(!package.watcher().approved);
     }
 }

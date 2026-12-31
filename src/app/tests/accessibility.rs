@@ -914,6 +914,8 @@ fn dismissing_the_omnibox_returns_focus_to_the_page() {
 #[cfg(target_os = "linux")]
 #[test]
 fn package_update_toast_announces_politely_and_dismisses_by_keyboard_and_pointer() {
+    use crate::platform::linux::package_update::{Status, with_test_status};
+
     for horizontal in [false, true] {
         let mut state = AppState::new(Some("example.com"));
         if horizontal {
@@ -921,14 +923,15 @@ fn package_update_toast_announces_politely_and_dismisses_by_keyboard_and_pointer
         } else {
             state.sidebar.collapsed = true;
         }
-        assert!(state.accepts_package_update_toast());
         let mut runtime = scene(state, (1280.0, 800.0));
         runtime.set_full_keyboard_access(true);
 
-        runtime.update(|state, tx| {
-            assert!(state.sync_package_update_toast_visible(true, true, tx));
-            // Calling sync again while already displayed is a no-op.
-            assert!(!state.sync_package_update_toast_visible(true, true, tx));
+        with_test_status(Status::RestartRequired, || {
+            runtime.update(|state, tx| {
+                assert!(state.sync_package_update_toast(true, tx));
+                // Calling sync again while already displayed is a no-op.
+                assert!(!state.sync_package_update_toast(true, tx));
+            })
         });
         runtime.frame(1.0 / 60.0);
         runtime.settle_all();
@@ -985,7 +988,9 @@ fn package_update_toast_announces_politely_and_dismisses_by_keyboard_and_pointer
 
     let mut mini = AppState::new(Some("example.com"));
     mini.mini = true;
-    assert!(!mini.accepts_package_update_toast());
+    with_test_status(Status::RestartRequired, || {
+        assert!(!mini.sync_package_update_toast(true, &mut elaris_ui::Tx::default()));
+    });
 }
 
 #[cfg(all(

@@ -6,7 +6,3 @@ pub(crate) mod appearance;
 pub(crate) mod default_browser;
 pub(crate) mod package_update;
 pub(crate) mod x11;
-
-pub(crate) fn package_manager() -> Option<&'static str> {
-    package_update::package_manager()
-}

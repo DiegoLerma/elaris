@@ -406,7 +406,7 @@ pub(crate) fn on_window_focus(state: &mut AppState, focused: bool, tx: &mut Tx) 
         state.refresh_default_browser();
     }
     #[cfg(target_os = "linux")]
-    if focused && state.workers_started && !elaris_ui::is_headless() {
+    if focused {
         crate::platform::linux::package_update::nudge();
     }
     #[cfg(target_os = "macos")]

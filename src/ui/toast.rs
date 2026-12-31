@@ -231,12 +231,20 @@ fn card(
         .press_on_return()
         .focus_ring(theme::FOCUS_WIDTH, 1.0, theme.focus)
         .on_press_tx(move |state: &mut AppState, tx| {
-            if crate::toast::Toasts::dismiss_by_user(state, id, tx)
+            if state.toasts.dismiss(id)
                 && let Some(tab) = target
                 && state.browser.tab(tab).is_some()
             {
                 state.activate(tab);
                 tx.focus(crate::ui::viewport::page_focus_key(&state.browser), false);
+            }
+            #[cfg(target_os = "linux")]
+            if state
+                .package_update_toast
+                .take_if(|toast| *toast == id)
+                .is_some()
+            {
+                crate::platform::linux::package_update::dismiss_toast();
             }
             tx.animated();
         })

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::AppState;
+#[cfg(target_os = "linux")]
+use crate::platform::linux::package_update::{self, RestartCheck};
 use elaris_ui::Tx;
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -15,16 +17,6 @@ pub(crate) enum Action {
 struct Pending {
     action: Action,
     windows: HashSet<u64>,
-    #[cfg(target_os = "linux")]
-    downloads: Vec<std::sync::Arc<std::sync::Mutex<elaris_core::downloads::DownloadList>>>,
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RestartApproval {
-    Approved,
-    Updating,
-    Cancelled,
 }
 
 thread_local! {
@@ -67,12 +59,7 @@ pub(crate) fn begin(action: Action, current: Option<(&mut AppState, &mut Tx)>) {
     if windows.is_empty() {
         return;
     }
-    PENDING.set(Some(Pending {
-        action,
-        windows,
-        #[cfg(target_os = "linux")]
-        downloads: Vec::new(),
-    }));
+    PENDING.set(Some(Pending { action, windows }));
     if let Some((state, tx)) = current {
         state.check_quit(tx);
     }
@@ -82,34 +69,16 @@ pub(crate) fn begin(action: Action, current: Option<(&mut AppState, &mut Tx)>) {
 }
 
 pub(super) fn approved(state: &mut AppState, tx: &mut Tx) {
+    // A window that already agreed to close can have started a transfer since.
     #[cfg(target_os = "linux")]
-    let blocked_by_downloads = PENDING.with_borrow_mut(|pending| {
-        let Some(request) = pending.as_mut() else {
-            return false;
-        };
-        if request.action != Action::Restart {
-            return false;
-        }
-        // Track every window's shared download lists so a transfer started in an already-approved
-        // window while another window was on `beforeunload` still blocks the final quit.
-        for list in state.browser.download_lists() {
-            if !request
-                .downloads
-                .iter()
-                .any(|existing| std::sync::Arc::ptr_eq(existing, &list))
-            {
-                request.downloads.push(list);
-            }
-        }
-        request
-            .downloads
-            .iter()
-            .any(crate::browser::Browser::download_list_has_active)
-    });
-    #[cfg(target_os = "linux")]
-    if blocked_by_downloads {
+    if PENDING.with_borrow(|pending| {
+        pending
+            .as_ref()
+            .is_some_and(|p| p.action == Action::Restart)
+    }) && state.any_unfinished_downloads()
+    {
         cancel();
-        state.show_downloads_block_restart(tx);
+        state.refuse_restart(super::tabs::FINISH_DOWNLOADS, tx);
         return;
     }
     let finished = PENDING.with_borrow_mut(|pending| {
@@ -128,32 +97,21 @@ pub(super) fn approved(state: &mut AppState, tx: &mut Tx) {
         }
         #[cfg(target_os = "linux")]
         Some(Action::Restart) => match approve_restart() {
-            RestartApproval::Approved => tx.quit(),
-            RestartApproval::Updating => {
-                state.restore_package_update_toast(tx);
-                state
-                    .toasts
-                    .show(tx, "Elaris is still updating. Try again shortly.");
-            }
-            RestartApproval::Cancelled => {}
+            RestartCheck::Ready => tx.quit(),
+            RestartCheck::Updating => state.refuse_restart(super::tabs::STILL_UPDATING, tx),
+            RestartCheck::Unavailable => {}
         },
         _ => {}
     }
 }
 
 #[cfg(target_os = "linux")]
-fn approve_restart() -> RestartApproval {
+fn approve_restart() -> RestartCheck {
     #[cfg(feature = "linux-updates")]
     if super::linux_updates::approve_restart() {
-        return RestartApproval::Approved;
+        return RestartCheck::Ready;
     }
-    match crate::platform::linux::package_update::approve_restart() {
-        crate::platform::linux::package_update::RestartCheck::Ready => RestartApproval::Approved,
-        crate::platform::linux::package_update::RestartCheck::Updating => RestartApproval::Updating,
-        crate::platform::linux::package_update::RestartCheck::Unavailable => {
-            RestartApproval::Cancelled
-        }
-    }
+    package_update::approve_restart()
 }
 
 pub(super) fn window_closed(id: u64) {
@@ -168,38 +126,29 @@ pub(super) fn cancel() {
         crate::platform::macos::menu::quit_cancelled();
     }
     #[cfg(target_os = "linux")]
-    crate::platform::linux::package_update::cancel_restart();
+    package_update::cancel_restart();
     PENDING.set(None);
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::platform::linux::package_update::{Status as PackageStatus, with_test_status};
     use elaris_core::context::ProfileId;
     use elaris_core::downloads::{DownloadId, Status, Update};
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
 
     #[test]
     fn download_started_in_previously_approved_window_blocks_final_restart() {
         let mut first = AppState::new(Some("example.com"));
         let mut second = AppState::new(Some("example.com"));
-        let list_a = Arc::new(Mutex::new(elaris_core::downloads::DownloadList::default()));
-        let list_b = Arc::new(Mutex::new(elaris_core::downloads::DownloadList::default()));
-        first
-            .browser
-            .share_downloads(ProfileId::DEFAULT, Arc::clone(&list_a));
-        second
-            .browser
-            .share_downloads(ProfileId::DEFAULT, Arc::clone(&list_b));
-
-        let mut windows = HashSet::new();
-        windows.insert(first.window_id);
-        windows.insert(second.window_id);
+        let root = tempfile::tempdir().unwrap();
+        let host = crate::profiles::host(crate::storage::Paths::for_profile_root(root.path()));
+        let host = host.unwrap();
+        let services = host.services(ProfileId::DEFAULT).unwrap();
         PENDING.set(Some(Pending {
             action: Action::Restart,
-            windows,
-            downloads: Vec::new(),
+            windows: HashSet::from([first.window_id, second.window_id]),
         }));
 
         let mut tx_a = Tx::default();
@@ -208,7 +157,7 @@ mod tests {
 
         // A download begins in window A after it already approved, while window B is still open.
         let id = DownloadId::next().unwrap();
-        list_a.lock().unwrap().apply(
+        services.shared().downloads().lock().unwrap().apply(
             id,
             Update {
                 source_url: "https://example.com/archive.tar.gz".into(),
@@ -244,42 +193,40 @@ mod tests {
     }
 
     #[test]
-    fn toast_action_during_pending_quit_does_not_leave_stale_toast_id() {
-        let mut state = AppState::new(Some("example.com"));
-        let mut tx = Tx::default();
-        assert!(state.sync_package_update_toast_visible(true, false, &mut tx));
-        let toast_id = state.package_update_toast.expect("tracked toast id");
+    fn toast_action_during_pending_quit_puts_the_notice_back() {
+        with_test_status(PackageStatus::RestartRequired, || {
+            let mut state = AppState::new(Some("example.com"));
+            let mut tx = Tx::default();
+            assert!(state.sync_package_update_toast(false, &mut tx));
+            let used = state.package_update_toast.expect("tracked toast id");
+            PENDING.set(Some(Pending {
+                action: Action::Quit,
+                windows: HashSet::from([state.window_id]),
+            }));
 
-        let mut windows = HashSet::new();
-        windows.insert(state.window_id);
-        PENDING.set(Some(Pending {
-            action: Action::Quit,
-            windows,
-            downloads: Vec::new(),
-        }));
-        assert!(pending());
-
-        crate::runtime::toast::Toasts::run_action(&mut state, toast_id, &mut tx);
-        assert!(
-            state.package_update_toast.is_none(),
-            "stale toast id must be cleared after Toasts::run_action removes the card"
-        );
-        cancel();
-        assert!(
-            state.sync_package_update_toast_visible(true, false, &mut tx),
-            "toast must be able to re-appear cleanly once the pending quit cancels"
-        );
+            crate::runtime::toast::Toasts::run_action(&mut state, used, &mut tx);
+            assert!(pending());
+            assert_eq!(state.toasts.shown.len(), 1);
+            assert_ne!(state.toasts.shown[0].id, used);
+            assert_eq!(
+                state.package_update_toast,
+                Some(state.toasts.shown[0].id),
+                "the notice on screen must be the tracked one"
+            );
+            cancel();
+        });
     }
 
     #[test]
     fn unavailable_restart_from_sidebar_dismisses_existing_toast_card() {
         let mut state = AppState::new(Some("example.com"));
         let mut tx = Tx::default();
-        assert!(state.sync_package_update_toast_visible(true, false, &mut tx));
+        with_test_status(PackageStatus::RestartRequired, || {
+            assert!(state.sync_package_update_toast(false, &mut tx));
+        });
         assert_eq!(state.toasts.shown.len(), 1);
 
-        // No native /usr/lib/elaris installation exists in unit tests, so prepare_restart returns
-        // Unavailable; triggering from sidebar/About must dismiss the orphaned toast card.
+        // Unit tests run from no native installation, so there is nothing to restart into.
         state.restart_for_package_update(&mut tx);
         assert!(state.package_update_toast.is_none());
         assert!(state.toasts.shown.is_empty());

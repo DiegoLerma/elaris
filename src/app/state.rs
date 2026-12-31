@@ -375,10 +375,12 @@ pub(crate) struct AppState {
     pub(super) workers_started: bool,
     #[cfg(any(
         all(feature = "update-preview", debug_assertions),
-        target_os = "linux",
+        all(target_os = "linux", feature = "linux-updates"),
         all(target_os = "macos", feature = "sparkle")
     ))]
     pub(super) update_revision: u64,
+    #[cfg(target_os = "linux")]
+    pub(super) package_update_status: crate::platform::linux::package_update::Status,
     #[cfg(target_os = "linux")]
     pub(crate) package_update_toast: Option<u64>,
     pub(crate) update_outline_trim: elaris_ui::Live<[f32; 2]>,

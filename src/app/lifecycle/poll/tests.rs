@@ -421,8 +421,11 @@ fn active_download_blocks_restart_and_preserves_package_update_toast() {
     };
     list.lock().unwrap().apply(id, active, false);
 
-    assert!(state.sync_package_update_toast_visible(true, false, &mut tx));
-    assert!(!state.update_can_restart(&mut tx));
+    use crate::platform::linux::package_update::{Status as PackageStatus, with_test_status};
+    with_test_status(PackageStatus::RestartRequired, || {
+        assert!(state.sync_package_update_toast(false, &mut tx));
+        assert!(!state.update_can_restart(&mut tx));
+    });
     let messages: Vec<_> = state
         .toasts
         .shown

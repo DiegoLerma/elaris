@@ -18,6 +18,11 @@ use elaris_session::spaces::SpaceId;
 /// crash-looping page can never keep its tab or window open.
 const CLOSE_DECISION_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[cfg(target_os = "linux")]
+pub(super) const FINISH_DOWNLOADS: &str = "Finish active downloads before restarting to update";
+#[cfg(target_os = "linux")]
+pub(super) const STILL_UPDATING: &str = "Elaris is still updating. Try again shortly.";
+
 pub(super) enum CloseAction {
     DeleteSpace(Box<super::space_delete::DeleteSpace>),
     Archive,
@@ -689,77 +694,58 @@ impl super::AppState {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn update_can_restart(&mut self, tx: &mut Tx) -> bool {
-        if self.browser.any_unfinished_downloads() {
-            self.show_downloads_block_restart(tx);
-            return false;
+        let blocked = self.any_unfinished_downloads();
+        if blocked {
+            self.refuse_restart(FINISH_DOWNLOADS, tx);
         }
-        true
+        !blocked
+    }
+
+    /// Whether a transfer is unfinished in any window. A restart ends them all.
+    #[cfg(target_os = "linux")]
+    pub(super) fn any_unfinished_downloads(&self) -> bool {
+        self.browser.any_unfinished_downloads()
+            || crate::profiles::opened().is_some_and(|host| host.any_unfinished_downloads())
+    }
+
+    /// Says why an update can't restart yet, above the notice that offers it.
+    #[cfg(target_os = "linux")]
+    pub(super) fn refuse_restart(&mut self, reason: &'static str, tx: &mut Tx) {
+        self.sync_package_update_toast(false, tx);
+        self.toasts.show(tx, reason);
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn show_downloads_block_restart(&mut self, tx: &mut Tx) {
-        self.restore_package_update_toast(tx);
-        self.toasts
-            .show(tx, "Finish active downloads before restarting to update");
+    pub(super) fn poll_package_update(&mut self, tx: &mut Tx) -> bool {
+        let status = crate::platform::linux::package_update::status();
+        let changed = std::mem::replace(&mut self.package_update_status, status) != status;
+        if changed {
+            tx.animated();
+        }
+        self.sync_package_update_toast(true, tx) | changed
     }
 
-    /// Shows or removes the persistent Linux package-update toast on this window.
+    /// Shows or removes this window's notice that an updated package needs a restart.
     #[cfg(target_os = "linux")]
-    pub(crate) fn sync_package_update_toast(&mut self, tx: &mut Tx) -> bool {
-        let want = self.accepts_package_update_toast()
+    pub(crate) fn sync_package_update_toast(&mut self, announce: bool, tx: &mut Tx) -> bool {
+        let want = !self.is_mini()
+            && self.setup.is_none()
             && crate::platform::linux::package_update::should_show_toast();
-        self.sync_package_update_toast_visible(want, true, tx)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn restore_package_update_toast(&mut self, tx: &mut Tx) {
-        if self.accepts_package_update_toast()
-            && crate::platform::linux::package_update::should_show_toast()
-        {
-            self.sync_package_update_toast_visible(true, false, tx);
-        } else if self
-            .package_update_toast
-            .is_some_and(|id| !self.toasts.shown.iter().any(|shown| shown.id == id))
-        {
-            self.package_update_toast = None;
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn accepts_package_update_toast(&self) -> bool {
-        !self.is_mini() && self.setup.is_none()
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn sync_package_update_toast_visible(
-        &mut self,
-        want: bool,
-        announce: bool,
-        tx: &mut Tx,
-    ) -> bool {
-        if !want {
-            if let Some(id) = self.package_update_toast.take() {
-                return self.toasts.dismiss(id);
-            }
+        // Running the card's action removes it without clearing its id.
+        let toasts = &self.toasts.shown;
+        self.package_update_toast
+            .take_if(|id| toasts.iter().all(|shown| shown.id != *id));
+        if want == self.package_update_toast.is_some() {
             return false;
         }
-        if self
-            .package_update_toast
-            .is_some_and(|id| self.toasts.shown.iter().any(|shown| shown.id == id))
-        {
-            return false;
+        if let Some(id) = self.package_update_toast.take() {
+            return self.toasts.dismiss(id);
         }
         let toast = crate::toast::Toast::new("Elaris needs a restart")
             .icon(&crate::ui::icons::RELOAD)
             .detail("Restarting closes private windows")
             .persistent()
-            .on_dismiss(|state, _| {
-                state.package_update_toast = None;
-                crate::platform::linux::package_update::dismiss_toast();
-            })
-            .action("Restart", |state, tx| {
-                state.restart_for_package_update(tx);
-            });
+            .action("Restart", Self::restart_for_package_update);
         self.package_update_toast = Some(self.toasts.show_with_id(tx, toast));
         if announce {
             tx.announce(
@@ -773,35 +759,23 @@ impl super::AppState {
     /// Starts a coordinated restart into the newly installed Linux package binary.
     #[cfg(target_os = "linux")]
     pub(crate) fn restart_for_package_update(&mut self, tx: &mut Tx) {
-        use crate::platform::linux::package_update::{self, RestartCheck};
+        use super::quit;
+        use crate::platform::linux::package_update::{RestartCheck, begin_restart};
 
-        if super::quit::pending() {
-            // If triggered from the toast while another quit prompt is open, Toasts::run_action
-            // already removed the card; put it back without re-announcing.
-            self.restore_package_update_toast(tx);
+        if quit::pending() {
+            self.sync_package_update_toast(false, tx);
             return;
-        }
-        match package_update::prepare_restart() {
-            RestartCheck::Ready => {}
-            RestartCheck::Updating => {
-                self.restore_package_update_toast(tx);
-                self.toasts
-                    .show(tx, "Elaris is still updating. Try again shortly.");
-                return;
-            }
-            RestartCheck::Unavailable => {
-                self.sync_package_update_toast_visible(false, false, tx);
-                return;
-            }
         }
         if !self.update_can_restart(tx) {
             return;
         }
-        if !package_update::begin_restart() {
-            self.restore_package_update_toast(tx);
-            return;
+        match begin_restart() {
+            RestartCheck::Ready => quit::begin(quit::Action::Restart, Some((self, tx))),
+            RestartCheck::Updating => self.refuse_restart(STILL_UPDATING, tx),
+            RestartCheck::Unavailable => {
+                self.sync_package_update_toast(false, tx);
+            }
         }
-        super::quit::begin(super::quit::Action::Restart, Some((self, tx)));
     }
 
     pub(crate) fn confirm_window_close(&mut self, tx: &mut Tx) {
