@@ -238,6 +238,21 @@ pub(crate) fn open_external_url(state: &mut AppState, url: &str, tx: &mut Tx) {
     let Some(url) = web_address(url) else {
         return;
     };
+    #[cfg(target_os = "linux")]
+    if !state.has_spaces() {
+        if let Some(handle) = super::registry::ordinary_handle() {
+            handle.update(move |state, tx| open_external_url(state, &url, tx));
+            return;
+        }
+        if state.has_link_space(&url) {
+            let mut window = AppState::build(None, false);
+            window.adopt_closed_pins();
+            window.launch_link = Some(url);
+            window.open_start_page(None, None);
+            crate::queue_browser_window(window, None);
+            return;
+        }
+    }
     if state.route_external(&url, tx) {
         if let Some(window) = super::native_window(state.window_id) {
             window.open();

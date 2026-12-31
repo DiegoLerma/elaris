@@ -206,6 +206,22 @@ impl AppState {
             })
     }
 
+    /// Mini windows don't sync Spaces. Check the shared catalog before opening a full window
+    /// for a rule whose destination may have been deleted.
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_link_space(&self, url: &str) -> bool {
+        let Some(name) = self.link_destination(url) else {
+            return false;
+        };
+        let shared = self.session_shared();
+        let sessions = shared.sessions();
+        let spaces = match sessions.catalog.entries() {
+            [] => self.browser.spaces().all(),
+            entries => entries,
+        };
+        spaces.iter().any(|space| space.name == name)
+    }
+
     /// False lets the caller open a mini window. A failed Space route still consumes the link.
     pub(super) fn route_external(&mut self, url: &str, tx: &mut Tx) -> bool {
         if !self.has_spaces() {
@@ -273,6 +289,29 @@ fn valid_domain(domain: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mini_window_only_requests_a_full_window_for_an_existing_space() {
+        let mut regular = AppState::new(Some("start.example"));
+        let mut mini = regular.empty_related_window().unwrap();
+        mini.make_mini();
+        mini.settings.link_routes = vec![
+            ("route.example".into(), "Space 1".into()),
+            ("work.example".into(), "Work".into()),
+        ];
+        assert!(mini.has_link_space("https://route.example/"));
+        assert!(!mini.has_link_space("https://work.example/"));
+        assert!(!mini.has_link_space("https://unmatched.example/"));
+        regular
+            .browser
+            .create_space("Work", None, None, ProfileId::DEFAULT)
+            .unwrap();
+        regular.publish_spaces();
+        assert!(mini.has_link_space("https://work.example/"));
+        crate::app::unregister_window(mini.window_id);
+        crate::app::unregister_window(regular.window_id);
+    }
 
     #[test]
     fn routes_external_web_links_by_order_and_exact_domain_boundaries() {

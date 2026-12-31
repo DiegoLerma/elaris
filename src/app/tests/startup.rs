@@ -29,6 +29,24 @@ fn forwarded_launch_opens_the_same_page_as_a_cold_start() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn forwarded_arguments_leave_an_older_mini_window_on_its_original_page() {
+    let mut mini = AppState::new(Some("mini.example"));
+    mini.make_mini();
+    let regular = AppState::new(Some("start.example"));
+    let app = elaris_ui::App::new(crate::app_spec(AppState::new_window, false));
+    crate::app::register_app_handle(regular.window_id, app.handle());
+    mini.open_launch_args(
+        elaris_ui::LaunchArgs::new(vec!["other.example".into()], None),
+        &mut Tx::default(),
+    );
+    assert_eq!(mini.browser.tabs().len(), 1);
+    assert_eq!(active_url(&mini), "https://mini.example");
+    crate::app::unregister_window(mini.window_id);
+    crate::app::unregister_window(regular.window_id);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn forwarded_web_links_are_left_to_the_url_hook() {
     let mut state = AppState::new(Some("start.example"));
     for input in [

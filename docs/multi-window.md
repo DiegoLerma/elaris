@@ -103,7 +103,9 @@ window.
   Linux through `single_instance`, scoped to the data and profile directories so a second launch
   forwards its links to the running process instead of starting another browser window. On Linux,
   a domain, search, absolute path or `file://` address passed on the command line opens in a tab
-  using the same address-bar rules as a fresh launch.
+  using the same address-bar rules as a fresh launch. If only mini or private windows remain,
+  Elaris opens a regular window for command-line tabs and links routed to a Space. Unmatched
+  web links still open in a mini window.
 - **Links from a page.** Cmd+Option-click on macOS, Ctrl+Alt-click on Linux, or **Open Link in Mini
   Window** opens a link in a mini window with the page's container and privacy mode. It loads the
   navigation the page prepared, so the referrer and origin are kept. Headless tooling and windows

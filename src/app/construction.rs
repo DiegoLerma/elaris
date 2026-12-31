@@ -900,6 +900,17 @@ impl AppState {
         if super::mini::web_url_rest(input).is_some() {
             return;
         }
+        if !self.has_spaces() {
+            if let Some(handle) = super::registry::ordinary_handle() {
+                handle.update(move |state, tx| state.open_launch_args(launch, tx));
+            } else {
+                let mut window = Self::build(None, false);
+                window.adopt_closed_pins();
+                window.open_start_page(Some(input), None);
+                crate::queue_browser_window(window, None);
+            }
+            return;
+        }
         match self.open_start_argument(input) {
             Ok(_) => super::focus_opened_tab(self, tx),
             Err(error) => self.toasts.show(tx, error.to_string()),
