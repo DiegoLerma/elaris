@@ -184,6 +184,53 @@ mod tests {
     }
 
     #[test]
+    fn a_save_request_for_an_approved_window_blocks_final_restart() {
+        let (mut second, fake, tab) = window_with_page();
+        let mut first = AppState::new(Some("other.example"));
+        first
+            .browser
+            .connect(second.browser.engine().unwrap().clone());
+        let source = first.browser.active_tab().unwrap().id();
+        let mut tx = Tx::default();
+        PENDING.set(Some(Pending {
+            action: Action::Restart,
+            windows: HashSet::from([first.window_id, second.window_id]),
+        }));
+        approved(&mut first, &mut tx);
+        second.check_quit(&mut tx);
+        assert!(waiting_for(second.window_id));
+
+        // The last window polls first, leaving the other window's prompt in the engine queue.
+        fake.updates
+            .send(DownloadPrompt(source, 1, "report.pdf".into()))
+            .unwrap();
+        fake.updates.send(CloseDecision(tab, true)).unwrap();
+        let polled = second.browser.poll();
+        second.poll_tab_close(&polled, &mut tx);
+        assert!(!pending());
+        assert!(
+            second
+                .toasts
+                .shown
+                .iter()
+                .any(|shown| shown.toast.message == FINISH_DOWNLOADS)
+        );
+
+        first.browser.poll();
+        let (_, _, reply) = first.browser.take_download_prompt().unwrap();
+        reply.send(None);
+        assert!(second.update_can_restart(&mut tx));
+
+        // A request can also arrive between polls. Closing its source makes it obsolete.
+        fake.updates
+            .send(DownloadPrompt(source, 2, "next.pdf".into()))
+            .unwrap();
+        assert!(!second.update_can_restart(&mut tx));
+        first.browser.close_tab(source);
+        assert!(second.update_can_restart(&mut tx));
+    }
+
+    #[test]
     fn a_save_request_behind_a_picker_in_an_approved_window_cancels_only_restart() {
         for action in [Action::Quit, Action::Restart] {
             let (mut state, fake, tab) = window_with_page();

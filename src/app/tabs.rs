@@ -701,15 +701,12 @@ impl super::AppState {
         !blocked
     }
 
-    /// Whether a transfer is unfinished in any window. A restart ends them all.
+    /// A restart drops every window's pending Save As requests and unfinished transfers.
     #[cfg(target_os = "linux")]
     pub(super) fn any_unfinished_downloads(&self) -> bool {
-        #[cfg(feature = "ladybird-bridge")]
-        if crate::engine::has_active_transfers() {
-            return true;
-        }
         self.download_dialog_open
             || self.browser.choosing_download_path()
+            || crate::engine::has_unfinished_downloads(self.browser.engine())
             || self.browser.any_unfinished_downloads()
             || crate::profiles::opened().is_some_and(|host| host.any_unfinished_downloads())
     }

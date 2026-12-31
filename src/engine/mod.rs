@@ -80,17 +80,33 @@ pub(crate) fn unregister_window_waker(window: u64) {
     }
 }
 
+fn process_engine() -> Option<&'static Engine> {
+    let (_, engine) = PROCESS_ENGINE.get()?.as_ref().ok()?;
+    Some(engine)
+}
+
 /// Drops what the engine keeps of a deleted profile's downloads, even while it restarts.
 pub(crate) fn forget_deleted_profile(profile: ProfileId) {
-    if let Some(Ok((_, engine))) = PROCESS_ENGINE.get() {
+    if let Some(engine) = process_engine() {
         engine.forget_profile(profile);
     }
 }
 
-/// The engine records transfers before their updates reach the windows' download lists.
-#[cfg(all(target_os = "linux", feature = "ladybird-bridge"))]
-pub(crate) fn has_active_transfers() -> bool {
-    matches!(PROCESS_ENGINE.get(), Some(Ok((_, engine))) if engine.updates.transfers.active())
+/// A window can approve restart before its next Save As request reaches its page.
+#[cfg(target_os = "linux")]
+pub(crate) fn has_unfinished_downloads(window_engine: Option<&Engine>) -> bool {
+    let Some(engine) = window_engine.or(process_engine()) else {
+        return false;
+    };
+    #[cfg(feature = "ladybird-bridge")]
+    if engine.updates.transfers.active() {
+        return true;
+    }
+    engine
+        .updates
+        .collect_pending()
+        .iter()
+        .any(|update| matches!(update, Update::DownloadPrompt(tab, ..) if tab.is_live()))
 }
 
 /// Waits for the engine to stop and save, for a bounded time, then runs `last`. Call it as the
@@ -483,8 +499,7 @@ struct SharedUpdates {
     /// each request it has yet to answer, oldest first. Whatever arrives of them before the last
     /// answer is dropped. A restart settles every request made before it.
     forgetting: Mutex<HashMap<ProfileId, Vec<u64>>>,
-    /// Profiles deleted in this run, whose updates no window can receive. Locked after `pending`
-    /// and `receiver`.
+    /// Profiles deleted in this run, whose updates no window can receive. Locked after `pending`.
     deleted: Mutex<HashSet<ProfileId>>,
     /// The engine thread's own record. Shared, as a command to it would be lost in a restart.
     #[cfg(feature = "ladybird-bridge")]
@@ -492,6 +507,19 @@ struct SharedUpdates {
 }
 
 impl SharedUpdates {
+    fn collect_pending(&self) -> std::sync::MutexGuard<'_, VecDeque<Update>> {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let receiver = self
+            .receiver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.extend(receiver.try_iter());
+        pending
+    }
+
     fn forgetting(&self) -> std::sync::MutexGuard<'_, HashMap<ProfileId, Vec<u64>>> {
         self.forgetting
             .lock()
@@ -587,10 +615,7 @@ impl Engine {
     ) -> Result<(), String> {
         #[cfg(feature = "ladybird-bridge")]
         {
-            let (_, engine) = PROCESS_ENGINE
-                .get()
-                .and_then(|engine| engine.as_ref().ok())
-                .ok_or_else(|| "web engine is unavailable".to_owned())?;
+            let engine = process_engine().ok_or_else(|| "web engine is unavailable".to_owned())?;
             let (finished, pending) = std::sync::mpsc::channel();
             engine.application().send(Command::ClearOnQuit(
                 profiles,
@@ -988,17 +1013,7 @@ impl Engine {
         private: bool,
         profile_wide: bool,
     ) -> Vec<Update> {
-        let mut pending = self
-            .updates
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let receiver = self
-            .updates
-            .receiver
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pending.extend(receiver.try_iter());
+        let mut pending = self.updates.collect_pending();
         if pending.is_empty() {
             return Vec::new();
         }
@@ -1159,17 +1174,7 @@ impl Engine {
     /// lost. A restart is counted after the old engine's last report, so for a window that has
     /// noticed one this is all the old engine said of the tab.
     pub(crate) fn discard_tab_updates(&self, tab: TabId) {
-        let mut pending = self
-            .updates
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let receiver = self
-            .updates
-            .receiver
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pending.extend(receiver.try_iter());
+        let mut pending = self.updates.collect_pending();
         pending.retain_mut(|update| {
             if let Update::Extensions(id, _, ExtensionTarget::Removal { visit, .. }, _) = update
                 && *id == tab
@@ -1185,17 +1190,7 @@ impl Engine {
     /// downloads again.
     pub(crate) fn forget_private_downloads(&self) {
         let profile = self.owner.profile;
-        let mut pending = self
-            .updates
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let receiver = self
-            .updates
-            .receiver
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pending.extend(receiver.try_iter());
+        let mut pending = self.updates.collect_pending();
         // Before the command is sent, as its answer can arrive at once.
         self.updates
             .forgetting()
@@ -1203,7 +1198,7 @@ impl Engine {
             .or_default()
             .push(self.generation());
         pending.retain(|update| update.origin() != Some(ContextKey::Private(profile)));
-        drop((pending, receiver));
+        drop(pending);
         // A restarted engine this window has not noticed knows none of them, and the old one's
         // last reports were all queued above.
         if !self.try_send(Command::ForgetPrivateDownloads(profile)) {
@@ -1220,17 +1215,7 @@ impl Engine {
     fn forget_profile(&self, profile: ProfileId) {
         #[cfg(feature = "ladybird-bridge")]
         self.updates.interrupted.forget_profile(profile);
-        let mut pending = self
-            .updates
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let receiver = self
-            .updates
-            .receiver
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pending.extend(receiver.try_iter());
+        let mut pending = self.updates.collect_pending();
         self.updates.deleted().insert(profile);
         pending.retain(|update| {
             update
