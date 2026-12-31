@@ -105,22 +105,33 @@ pub(super) fn approved(state: &mut AppState, tx: &mut Tx) {
             tx.quit();
         }
         #[cfg(target_os = "linux")]
-        Some(Action::Restart) => match approve_restart() {
-            RestartCheck::Ready => tx.quit(),
-            RestartCheck::Updating => state.refuse_restart(super::tabs::STILL_UPDATING, tx),
-            RestartCheck::Unavailable => {}
-        },
+        Some(Action::Restart) => approve_restart(state, tx),
         _ => {}
     }
 }
 
 #[cfg(target_os = "linux")]
-fn approve_restart() -> RestartCheck {
+fn approve_restart(state: &mut AppState, tx: &mut Tx) {
     #[cfg(feature = "linux-updates")]
     if super::linux_updates::approve_restart() {
-        return RestartCheck::Ready;
+        return quit_after_approval(state, tx, super::linux_updates::cancel_install);
     }
-    package_update::approve_restart()
+    match package_update::approve_restart() {
+        RestartCheck::Ready => quit_after_approval(state, tx, package_update::cancel_restart),
+        RestartCheck::Updating => state.refuse_restart(super::tabs::STILL_UPDATING, tx),
+        RestartCheck::Unavailable => {}
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn quit_after_approval(state: &mut AppState, tx: &mut Tx, revoke: impl FnOnce()) {
+    // The engine can report a download while the final package inspection reads the disk.
+    if state.any_unfinished_downloads() {
+        revoke();
+        state.refuse_restart(super::tabs::FINISH_DOWNLOADS, tx);
+    } else {
+        tx.quit();
+    }
 }
 
 pub(super) fn window_closed(id: u64) {
@@ -158,6 +169,28 @@ mod tests {
         let tab = state.browser.active_tab().unwrap().id();
         state.browser.tab_mut(tab).unwrap().engine.pending_load = None;
         (state, fake, tab)
+    }
+
+    #[test]
+    fn a_save_request_during_final_inspection_revokes_restart_approval() {
+        let (mut state, fake, tab) = window_with_page();
+        let mut tx = Tx::default();
+        assert!(state.update_can_restart(&mut tx));
+        fake.updates
+            .send(DownloadPrompt(tab, 1, "report.pdf".into()))
+            .unwrap();
+
+        let mut approved = true;
+        quit_after_approval(&mut state, &mut tx, || approved = false);
+        assert!(!approved);
+        assert_eq!(
+            state.toasts.shown.last().unwrap().toast.message,
+            FINISH_DOWNLOADS
+        );
+        state.browser.poll();
+        let (_, _, reply) = state.browser.take_download_prompt().unwrap();
+        reply.send(None);
+        quit_after_approval(&mut state, &mut tx, || panic!("retry was revoked"));
     }
 
     #[test]

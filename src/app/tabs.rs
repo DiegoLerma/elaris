@@ -706,9 +706,9 @@ impl super::AppState {
     pub(super) fn any_unfinished_downloads(&self) -> bool {
         self.download_dialog_open
             || self.browser.choosing_download_path()
-            || crate::engine::has_unfinished_downloads(self.browser.engine())
             || self.browser.any_unfinished_downloads()
             || crate::profiles::opened().is_some_and(|host| host.any_unfinished_downloads())
+            || crate::engine::has_unfinished_downloads(self.browser.engine())
     }
 
     /// Says why an update can't restart yet, above the notice that offers it.
