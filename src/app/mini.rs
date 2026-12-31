@@ -235,16 +235,19 @@ pub(super) fn poll(state: &mut AppState, tx: &mut Tx) -> bool {
 
 /// Rune's hook for a link another app opened with Elaris.
 pub(crate) fn open_external_url(state: &mut AppState, url: &str, tx: &mut Tx) {
-    if let Some(url) = web_address(url)
-        && !state.route_external(&url, tx)
-    {
-        if let Some(window) = state.empty_related_window() {
-            crate::queue_browser_window(window.into_mini(WindowStart::Url(url)), None);
-        } else {
-            state
-                .toasts
-                .show(tx, "Could not open the link with this container");
+    let Some(url) = web_address(url) else {
+        return;
+    };
+    if state.route_external(&url, tx) {
+        if let Some(window) = super::native_window(state.window_id) {
+            window.open();
         }
+    } else if let Some(window) = state.empty_related_window() {
+        crate::queue_browser_window(window.into_mini(WindowStart::Url(url)), None);
+    } else {
+        state
+            .toasts
+            .show(tx, "Could not open the link with this container");
     }
 }
 
