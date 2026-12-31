@@ -17,6 +17,7 @@ fn forwarded_launch_opens_the_same_page_as_a_cold_start() {
     let mut tx = Tx::default();
     for input in [
         "example.com",
+        "https://example.com/a b",
         "file:///tmp/page.html",
         "/tmp/my page.html",
         "test query",
@@ -99,19 +100,45 @@ fn forwarded_launch_without_a_page_selects_only_a_regular_window() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn forwarded_web_links_are_left_to_the_url_hook() {
-    let mut state = AppState::new(Some("start.example"));
-    for input in [
-        "https://example.com",
-        "HTTP://example.com",
-        "https://bad host",
+fn forwarded_web_links_follow_space_rules_once() {
+    for (input, delivered_by_rune) in [
+        (" https://route.example/", false),
+        ("https://route.example/", true),
+        ("HTTP://route.example/", true),
+        ("https://route.example/ ", true),
     ] {
         for args in [&[input][..], &["--theme", "dark", input]] {
-            state.open_launch_args(forwarded_args(args), &mut Tx::default());
+            let mut state = AppState::new(Some("start.example"));
+            let work = state
+                .browser
+                .create_space("Work", None, None, elaris_core::context::ProfileId::DEFAULT)
+                .unwrap();
+            state.settings.link_routes = vec![("route.example".into(), "Work".into())];
+            let mut tx = Tx::default();
+            state.open_launch_args(forwarded_args(args), &mut tx);
+            if delivered_by_rune {
+                assert_eq!(state.browser.tabs().len(), 1, "{args:?}");
+                open_external_url(&mut state, input, &mut tx);
+            }
+            assert_eq!(state.browser.active_space(), work, "{args:?}");
+            assert_eq!(state.browser.tabs().len(), 2, "{args:?}");
+            assert_eq!(active_url(&state), input.trim(), "{args:?}");
         }
     }
-    assert_eq!(state.browser.tabs().len(), 1);
-    assert_eq!(active_url(&state), "https://start.example");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forwarded_invalid_web_hosts_show_an_error_without_opening_a_tab() {
+    for input in ["https://bad host", "https:///path"] {
+        let mut state = AppState::new(Some("start.example"));
+        let mut tx = Tx::default();
+        state.open_launch_args(forwarded_args(&[input]), &mut tx);
+        open_external_url(&mut state, input, &mut tx);
+        assert_eq!(state.browser.tabs().len(), 1, "{input}");
+        assert_eq!(active_url(&state), "https://start.example", "{input}");
+        assert_eq!(state.toasts.shown.len(), 1, "{input}");
+    }
 }
 
 #[test]

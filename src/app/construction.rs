@@ -901,8 +901,19 @@ impl AppState {
             }
             return;
         };
-        // Rune independently delivers these to on_open_url, including its validation and Space rules.
-        if super::mini::web_url_rest(input).is_some() {
+        if let Some(url) = super::mini::web_address(input) {
+            // Rune also calls on_open_url unless leading whitespace hid the scheme.
+            if input.starts_with(char::is_whitespace) {
+                super::open_external_url(self, &url, tx);
+            }
+            return;
+        }
+        // The address bar accepts spaces in paths, but an invalid host must not open a tab.
+        let trimmed = input.trim();
+        if let Some(authority) = super::mini::web_authority(trimmed)
+            && (authority.is_empty() || crate::browser::web_address(trimmed).is_none())
+        {
+            self.toasts.show(tx, "Invalid web address");
             return;
         }
         if !self.has_spaces() {
