@@ -136,6 +136,16 @@ impl AppState {
         Self::build(None, false).into_mini(WindowStart::Url(url))
     }
 
+    fn unmatched_link_window(&self, url: String) -> Option<Self> {
+        // Linux may deliver a link from another app to the last private window.
+        let window = if cfg!(target_os = "linux") {
+            self.empty_regular_window()?
+        } else {
+            self.empty_related_window()?
+        };
+        Some(window.into_mini(WindowStart::Url(url)))
+    }
+
     #[cfg(target_os = "linux")]
     fn routed_window(url: String, space: elaris_session::spaces::Space) -> Self {
         let mut window = Self::build(None, false);
@@ -277,8 +287,8 @@ pub(crate) fn open_external_url(state: &mut AppState, url: &str, tx: &mut Tx) {
         if let Some(window) = super::native_window(state.window_id) {
             window.open();
         }
-    } else if let Some(window) = state.empty_related_window() {
-        crate::queue_browser_window(window.into_mini(WindowStart::Url(url)), None);
+    } else if let Some(window) = state.unmatched_link_window(url) {
+        crate::queue_browser_window(window, None);
     } else {
         state
             .toasts
@@ -339,6 +349,36 @@ mod tests {
     use crate::tab::TabSection;
     use elaris_session::Session;
     use elaris_session::internal::InternalPage;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn forwarded_links_from_private_listeners_open_in_regular_mini_windows() {
+        use crate::engine::{Command, Engine};
+        use elaris_core::context::ContextKey;
+
+        let url = "https://external.example/";
+        for mini in [false, true] {
+            let mut listener = AppState::new_private_window_with_url("https://private.example/");
+            if mini {
+                listener.make_mini();
+            }
+            let mut window = listener.unmatched_link_window(url.into()).unwrap();
+            assert!(window.is_mini());
+            let (engine, fake) = Engine::fake();
+            window.browser.connect(engine);
+            assert!(super::poll(&mut window, &mut elaris_ui::Tx::default()));
+            let page = window.browser.active_tab().unwrap();
+            assert_eq!(page.url, url);
+            let context = fake.commands.try_iter().find_map(|command| match command {
+                Command::Open(id, _, context, ..) if id == page.id() => Some(context.key),
+                _ => None,
+            });
+            assert_eq!(context, Some(ContextKey::DEFAULT));
+            assert!(listener.browser.private);
+            crate::app::unregister_window(window.window_id);
+            crate::app::unregister_window(listener.window_id);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

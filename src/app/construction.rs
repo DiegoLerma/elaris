@@ -749,7 +749,7 @@ impl AppState {
     }
 
     /// An empty window of this window's profile that is not private, even when this one is.
-    fn empty_regular_window(&self) -> Option<Self> {
+    pub(super) fn empty_regular_window(&self) -> Option<Self> {
         let mut state = Self::build_state(
             None,
             false,
