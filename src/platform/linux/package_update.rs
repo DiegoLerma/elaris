@@ -117,7 +117,8 @@ static PACKAGE: OnceLock<Option<Package>> = OnceLock::new();
 fn package() -> Option<&'static Package> {
     PACKAGE
         .get_or_init(|| {
-            let (manager, prefix) = classify_executable(&std::env::current_exe().ok()?)?;
+            let (manager, prefix) =
+                classify_executable(&std::env::current_exe().ok()?, env!("ELARIS_CHANNEL"))?;
             let running = fs::metadata("/proc/self/exe").ok()?;
             let mut package = Package::new(manager, prefix.into(), ROOT_UID);
             package.baseline = package
@@ -366,7 +367,10 @@ fn relaunch_command(executable: &Path) -> Command {
 }
 
 /// The package manager and prefix of a native installation's executable.
-fn classify_executable(path: &Path) -> Option<(&'static str, &'static str)> {
+fn classify_executable(path: &Path, channel: &str) -> Option<(&'static str, &'static str)> {
+    if channel == "dev" {
+        return None;
+    }
     let path = path.to_str()?;
     // Linux marks the path of an executable that was already replaced.
     match path.strip_suffix(" (deleted)").unwrap_or(path) {
@@ -511,25 +515,18 @@ mod tests {
     }
 
     #[test]
-    fn classifies_apt_and_dnf_paths_even_after_deletion_suffix() {
-        assert_eq!(
-            classify_executable(Path::new("/usr/lib/elaris/bin/elaris")).map(|v| v.0),
-            Some("APT")
-        );
-        assert_eq!(
-            classify_executable(Path::new("/usr/lib/elaris/bin/elaris (deleted)")).map(|v| v.0),
-            Some("APT")
-        );
-        assert_eq!(
-            classify_executable(Path::new("/usr/lib64/elaris/bin/elaris")).map(|v| v.0),
-            Some("DNF")
-        );
-        assert_eq!(
-            classify_executable(Path::new("/usr/lib64/elaris/bin/elaris (deleted)")).map(|v| v.0),
-            Some("DNF")
-        );
-        assert!(classify_executable(Path::new("/home/user/Elaris.AppImage")).is_none());
-        assert!(classify_executable(Path::new("/app/bin/elaris")).is_none());
+    fn classifies_apt_and_dnf_paths_except_on_the_dev_channel() {
+        for (manager, prefix) in [("APT", "/usr/lib/elaris"), ("DNF", "/usr/lib64/elaris")] {
+            for suffix in ["", " (deleted)"] {
+                let path = PathBuf::from(format!("{prefix}/bin/elaris{suffix}"));
+                assert_eq!(classify_executable(&path, "dev"), None);
+                for channel in ["stable", "beta"] {
+                    assert_eq!(classify_executable(&path, channel), Some((manager, prefix)));
+                }
+            }
+        }
+        assert!(classify_executable(Path::new("/home/user/Elaris.AppImage"), "stable").is_none());
+        assert!(classify_executable(Path::new("/app/bin/elaris"), "beta").is_none());
     }
 
     #[test]
