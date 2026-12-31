@@ -8,7 +8,7 @@ pub(super) fn poll_idle(state: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
     let idle_changed = state.poll_idle(tx) | crate::ui::viewport::poll_handle(state, clock, tx);
     #[cfg(any(
         all(feature = "update-preview", debug_assertions),
-        all(target_os = "linux", feature = "linux-updates"),
+        target_os = "linux",
         all(target_os = "macos", feature = "sparkle")
     ))]
     let idle_changed = idle_changed | {
@@ -33,7 +33,19 @@ pub(super) fn poll_idle(state: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
             }
             tx.animated();
         }
-        changed
+        #[cfg(target_os = "linux")]
+        let toast_changed = if changed
+            || (state.package_update_toast.is_none()
+                && state.accepts_package_update_toast()
+                && crate::platform::linux::package_update::should_show_toast())
+        {
+            state.sync_package_update_toast(tx)
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let toast_changed = false;
+        changed || toast_changed
     };
     idle_changed
 }

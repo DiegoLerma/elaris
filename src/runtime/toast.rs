@@ -39,6 +39,8 @@ pub(crate) struct Toast {
     pub(crate) switch_to: Option<TabId>,
     pub(crate) persistent: bool,
     pub(crate) action: Option<Action>,
+    #[cfg(target_os = "linux")]
+    on_dismiss: Option<Run>,
 }
 
 /// What a toast's button does, run at most once.
@@ -59,6 +61,8 @@ impl Toast {
             download: None,
             persistent: false,
             action: None,
+            #[cfg(target_os = "linux")]
+            on_dismiss: None,
             switch_to: None,
         }
     }
@@ -87,6 +91,13 @@ impl Toast {
             label,
             run: Box::new(run),
         });
+        self
+    }
+
+    /// Runs when the user dismisses the toast directly (not on programmatic removal).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn on_dismiss(mut self, run: impl FnOnce(&mut AppState, &mut Tx) + 'static) -> Self {
+        self.on_dismiss = Some(Box::new(run));
         self
     }
 
@@ -274,6 +285,21 @@ impl Toasts {
         let before = self.shown.len();
         self.shown.retain(|shown| shown.id != id);
         self.shown.len() != before
+    }
+
+    /// Dismisses a toast because the user clicked or activated it, running any `on_dismiss` hook.
+    pub(crate) fn dismiss_by_user(state: &mut AppState, id: u64, tx: &mut Tx) -> bool {
+        let Some(index) = state.toasts.shown.iter().position(|shown| shown.id == id) else {
+            return false;
+        };
+        let shown = state.toasts.shown.remove(index);
+        #[cfg(target_os = "linux")]
+        if let Some(on_dismiss) = shown.toast.on_dismiss {
+            on_dismiss(state, tx);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (shown, tx);
+        true
     }
 
     /// Copies `url` and confirms it with a toast. Every copy of the page address goes through here.

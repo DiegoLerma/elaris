@@ -231,7 +231,7 @@ fn card(
         .press_on_return()
         .focus_ring(theme::FOCUS_WIDTH, 1.0, theme.focus)
         .on_press_tx(move |state: &mut AppState, tx| {
-            if state.toasts.dismiss(id)
+            if crate::toast::Toasts::dismiss_by_user(state, id, tx)
                 && let Some(tab) = target
                 && state.browser.tab(tab).is_some()
             {

@@ -32,6 +32,8 @@ static FIRST_UI_FRAME_DRAWN: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     startup_perf::start();
+    #[cfg(target_os = "linux")]
+    platform::linux::package_update::capture_installation();
     // Direct development launches bypass macOS bundle handoff. Keep independent
     // data directories available for side-by-side runs.
     #[cfg(all(target_os = "macos", debug_assertions, feature = "ladybird-bridge"))]
@@ -162,6 +164,8 @@ fn finish_shutdown() {
         startup_perf::write_report();
         #[cfg(all(target_os = "linux", feature = "linux-updates"))]
         app::linux_updates::finish();
+        #[cfg(target_os = "linux")]
+        platform::linux::package_update::finish();
     });
 }
 

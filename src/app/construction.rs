@@ -341,10 +341,12 @@ impl AppState {
             workers_started: false,
             #[cfg(any(
                 all(feature = "update-preview", debug_assertions),
-                all(target_os = "linux", feature = "linux-updates"),
+                target_os = "linux",
                 all(target_os = "macos", feature = "sparkle")
             ))]
             update_revision: 0,
+            #[cfg(target_os = "linux")]
+            package_update_toast: None,
             update_outline_trim: elaris_ui::Live::new([0.0, 0.0]),
             window_was_closed: false,
             pending_detach: false,

@@ -687,14 +687,121 @@ impl super::AppState {
         self.begin_close(targets, CloseAction::Window { quit: false })
     }
 
-    #[cfg(all(target_os = "linux", feature = "linux-updates"))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn update_can_restart(&mut self, tx: &mut Tx) -> bool {
         if self.browser.any_unfinished_downloads() {
-            self.toasts
-                .show(tx, "Finish active downloads before restarting to update");
+            self.show_downloads_block_restart(tx);
             return false;
         }
         true
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn show_downloads_block_restart(&mut self, tx: &mut Tx) {
+        self.restore_package_update_toast(tx);
+        self.toasts
+            .show(tx, "Finish active downloads before restarting to update");
+    }
+
+    /// Shows or removes the persistent Linux package-update toast on this window.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sync_package_update_toast(&mut self, tx: &mut Tx) -> bool {
+        let want = self.accepts_package_update_toast()
+            && crate::platform::linux::package_update::should_show_toast();
+        self.sync_package_update_toast_visible(want, true, tx)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn restore_package_update_toast(&mut self, tx: &mut Tx) {
+        if self.accepts_package_update_toast()
+            && crate::platform::linux::package_update::should_show_toast()
+        {
+            self.sync_package_update_toast_visible(true, false, tx);
+        } else if self
+            .package_update_toast
+            .is_some_and(|id| !self.toasts.shown.iter().any(|shown| shown.id == id))
+        {
+            self.package_update_toast = None;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn accepts_package_update_toast(&self) -> bool {
+        !self.is_mini() && self.setup.is_none()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn sync_package_update_toast_visible(
+        &mut self,
+        want: bool,
+        announce: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        if !want {
+            if let Some(id) = self.package_update_toast.take() {
+                return self.toasts.dismiss(id);
+            }
+            return false;
+        }
+        if self
+            .package_update_toast
+            .is_some_and(|id| self.toasts.shown.iter().any(|shown| shown.id == id))
+        {
+            return false;
+        }
+        let toast = crate::toast::Toast::new("Elaris needs a restart")
+            .icon(&crate::ui::icons::RELOAD)
+            .detail("Restarting closes private windows")
+            .persistent()
+            .on_dismiss(|state, _| {
+                state.package_update_toast = None;
+                crate::platform::linux::package_update::dismiss_toast();
+            })
+            .action("Restart", |state, tx| {
+                state.restart_for_package_update(tx);
+            });
+        self.package_update_toast = Some(self.toasts.show_with_id(tx, toast));
+        if announce {
+            tx.announce(
+                "Elaris needs a restart. Your installation changed; restart to keep media and pages working. Restarting closes private windows.",
+                elaris_ui::LiveRegion::Polite,
+            );
+        }
+        true
+    }
+
+    /// Starts a coordinated restart into the newly installed Linux package binary.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn restart_for_package_update(&mut self, tx: &mut Tx) {
+        use crate::platform::linux::package_update::{self, RestartCheck};
+
+        if super::quit::pending() {
+            // If triggered from the toast while another quit prompt is open, Toasts::run_action
+            // already removed the card; put it back without re-announcing.
+            self.restore_package_update_toast(tx);
+            return;
+        }
+        match package_update::prepare_restart() {
+            RestartCheck::Ready => {}
+            RestartCheck::Updating => {
+                self.restore_package_update_toast(tx);
+                self.toasts
+                    .show(tx, "Elaris is still updating. Try again shortly.");
+                return;
+            }
+            RestartCheck::Unavailable => {
+                self.sync_package_update_toast_visible(false, false, tx);
+                return;
+            }
+        }
+        if !self.update_can_restart(tx) {
+            return;
+        }
+        if !package_update::begin_restart() {
+            self.restore_package_update_toast(tx);
+            return;
+        }
+        super::quit::begin(super::quit::Action::Restart, Some((self, tx)));
     }
 
     pub(crate) fn confirm_window_close(&mut self, tx: &mut Tx) {

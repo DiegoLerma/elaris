@@ -172,6 +172,11 @@ impl AppState {
         self.browser
             .share_profile_downloads(id, services.shared().downloads());
         self.represented.insert(id, services);
+        if super::quit::pending() {
+            // A newly represented profile can start transfers or open tabs after this window
+            // already approved a pending quit or restart; cancel so the user explicitly confirms.
+            super::quit::cancel();
+        }
         if self.workers_started {
             self.wake_on_storage_results();
         }

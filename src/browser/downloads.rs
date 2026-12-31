@@ -162,19 +162,36 @@ impl Browser {
         self.download_list().counts(self.private).running
     }
 
+    /// Every shared download list this window browses with (its current list plus any spaces'
+    /// profiles), deduplicated by pointer identity.
+    pub(crate) fn download_lists(&self) -> Vec<std::sync::Arc<std::sync::Mutex<DownloadList>>> {
+        let mut lists = vec![std::sync::Arc::clone(&self.downloads)];
+        for list in self.profile_downloads.values() {
+            if !lists
+                .iter()
+                .any(|existing| std::sync::Arc::ptr_eq(existing, list))
+            {
+                lists.push(std::sync::Arc::clone(list));
+            }
+        }
+        lists
+    }
+
+    /// Whether a download list still has an unfinished transfer, private or not.
+    pub(crate) fn download_list_has_active(
+        list: &std::sync::Arc<std::sync::Mutex<DownloadList>>,
+    ) -> bool {
+        let list = list
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        list.counts(false).active != 0 || list.counts(true).active != 0
+    }
+
     /// Whether any profile this window browses with still has a transfer, private or not.
     pub(crate) fn any_unfinished_downloads(&self) -> bool {
-        // The list on screen is usually one of the profiles' lists too.
-        let others = self
-            .profile_downloads
-            .values()
-            .filter(|list| !std::sync::Arc::ptr_eq(list, &self.downloads));
-        std::iter::once(&self.downloads).chain(others).any(|list| {
-            let list = list
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            list.counts(false).active != 0 || list.counts(true).active != 0
-        })
+        self.download_lists()
+            .iter()
+            .any(Self::download_list_has_active)
     }
 
     /// Forgets this private window's profile's private downloads as its last private window
