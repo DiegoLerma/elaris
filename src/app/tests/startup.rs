@@ -6,6 +6,11 @@ use crate::storage::Paths;
 use elaris_ui::Mods;
 
 #[cfg(target_os = "linux")]
+fn forwarded_args(args: &[&str]) -> elaris_ui::LaunchArgs {
+    elaris_ui::LaunchArgs::new(args.iter().map(|&arg| arg.into()).collect(), None)
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn forwarded_launch_opens_the_same_page_as_a_cold_start() {
     let mut state = AppState::new(Some("start.example"));
@@ -18,12 +23,27 @@ fn forwarded_launch_opens_the_same_page_as_a_cold_start() {
     ] {
         let expected = AppState::new(Some(input));
         let previous = state.browser.tabs().len();
-        state.open_launch_args(
-            elaris_ui::LaunchArgs::new(vec![input.into()], None),
-            &mut tx,
-        );
+        state.open_launch_args(forwarded_args(&[input]), &mut tx);
         assert_eq!(state.browser.tabs().len(), previous + 1, "{input}");
         assert_eq!(active_url(&state), active_url(&expected), "{input}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forwarded_launch_skips_tooling_flags_before_the_page() {
+    let mut state = AppState::new(Some("start.example"));
+    for args in [
+        &["--theme", "dark", "example.com"][..],
+        &["--native", "--keys", "top-right", "example.com"],
+        &["--keys", "example.com"],
+        &["--playground", "Story", "example.com"],
+        &["--playground", "--theme", "light", "example.com"],
+    ] {
+        let previous = state.browser.tabs().len();
+        state.open_launch_args(forwarded_args(args), &mut Tx::default());
+        assert_eq!(state.browser.tabs().len(), previous + 1, "{args:?}");
+        assert_eq!(active_url(&state), "https://example.com", "{args:?}");
     }
 }
 
@@ -35,10 +55,7 @@ fn forwarded_arguments_leave_an_older_mini_window_on_its_original_page() {
     let regular = AppState::new(Some("start.example"));
     let app = elaris_ui::App::new(crate::app_spec(AppState::new_window, false));
     crate::app::register_app_handle(regular.window_id, app.handle());
-    mini.open_launch_args(
-        elaris_ui::LaunchArgs::new(vec!["other.example".into()], None),
-        &mut Tx::default(),
-    );
+    mini.open_launch_args(forwarded_args(&["other.example"]), &mut Tx::default());
     assert_eq!(mini.browser.tabs().len(), 1);
     assert_eq!(active_url(&mini), "https://mini.example");
     crate::app::unregister_window(mini.window_id);
@@ -51,7 +68,7 @@ fn forwarded_launch_without_a_page_selects_only_a_regular_window() {
     let private = AppState::new_private_window();
     let mut mini = AppState::new(Some("mini.example"));
     mini.make_mini();
-    let regular = AppState::new_window();
+    let mut regular = AppState::new(Some("start.example"));
     for state in [&private, &mini, &regular] {
         let app = elaris_ui::App::new(crate::app_spec(AppState::new_window, state.is_mini()));
         register_app_handle(state.window_id, app.handle());
@@ -62,6 +79,17 @@ fn forwarded_launch_without_a_page_selects_only_a_regular_window() {
         registry::ordinary_native_window().unwrap().key(),
         regular.window_id.to_string()
     );
+    for args in [
+        &["--theme", "dark"][..],
+        &["--native"],
+        &["--theme"],
+        &["-h"],
+        &[],
+    ] {
+        regular.open_launch_args(forwarded_args(args), &mut Tx::default());
+        assert_eq!(regular.browser.tabs().len(), 1, "{args:?}");
+        assert_eq!(active_url(&regular), "https://start.example", "{args:?}");
+    }
     for state in [&regular, &mini] {
         unregister_window(state.window_id);
         assert!(registry::ordinary_native_window().is_none());
@@ -78,8 +106,9 @@ fn forwarded_web_links_are_left_to_the_url_hook() {
         "HTTP://example.com",
         "https://bad host",
     ] {
-        let launch = elaris_ui::LaunchArgs::new(vec![input.into()], None);
-        state.open_launch_args(launch, &mut Tx::default());
+        for args in [&[input][..], &["--theme", "dark", input]] {
+            state.open_launch_args(forwarded_args(args), &mut Tx::default());
+        }
     }
     assert_eq!(state.browser.tabs().len(), 1);
     assert_eq!(active_url(&state), "https://start.example");

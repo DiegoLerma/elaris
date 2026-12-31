@@ -893,7 +893,7 @@ impl AppState {
         tx: &mut elaris_ui::Tx,
     ) {
         // Registering on_open_args also takes over launches without a page from on_reopen.
-        let Some(input) = launch.args.first().and_then(|arg| arg.to_str()) else {
+        let Some(input) = forwarded_page(&launch.args) else {
             if let Some(window) = super::registry::ordinary_native_window() {
                 window.open();
             } else {
@@ -938,6 +938,33 @@ impl AppState {
         };
         self.open_tab_in_front(&url)
     }
+}
+
+/// Rune forwards raw arguments. Its startup parser sets process-wide state and can exit.
+#[cfg(target_os = "linux")]
+fn forwarded_page(args: &[std::ffi::OsString]) -> Option<&str> {
+    use elaris_ui::tooling::{FlagValue, flags};
+
+    let mut args = args.iter().peekable();
+    while let Some(arg) = args.next() {
+        let arg = arg.to_str()?;
+        let Some(flag) = flags()
+            .iter()
+            .find(|flag| flag.name == arg || flag.short == Some(arg))
+        else {
+            return Some(arg);
+        };
+        args.next_if(|next| match flag.value {
+            FlagValue::Required(_) => true,
+            FlagValue::Optional("CORNER") => matches!(
+                next.to_str(),
+                Some("top" | "top-left" | "top-right" | "bottom" | "bottom-left" | "bottom-right")
+            ),
+            FlagValue::Optional(_) => !next.as_encoded_bytes().starts_with(b"--"),
+            _ => false,
+        });
+    }
+    None
 }
 
 #[derive(Default)]
