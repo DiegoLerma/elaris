@@ -160,6 +160,30 @@ mod tests {
     }
 
     #[test]
+    fn a_save_dialog_opened_after_window_approval_cancels_only_a_restart() {
+        for action in [Action::Quit, Action::Restart] {
+            let mut first = AppState::new(Some("example.com"));
+            let second = AppState::new(Some("other.example"));
+            let mut tx = Tx::default();
+            PENDING.set(Some(Pending {
+                action,
+                windows: HashSet::from([first.window_id, second.window_id]),
+            }));
+            approved(&mut first, &mut tx);
+            assert!(waiting_for(second.window_id));
+            first.choose_download_path(
+                ProfileId::DEFAULT,
+                "retry.zip".into(),
+                &mut tx,
+                |_, _, _| {},
+            );
+            assert!(first.download_dialog_open);
+            assert_eq!(waiting_for(second.window_id), action == Action::Quit);
+            cancel();
+        }
+    }
+
+    #[test]
     fn download_started_in_previously_approved_window_blocks_final_restart() {
         let mut first = AppState::new(Some("example.com"));
         let mut second = AppState::new(Some("example.com"));

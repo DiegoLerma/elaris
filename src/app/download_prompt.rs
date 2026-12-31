@@ -36,6 +36,12 @@ impl AppState {
         if self.download_dialog_open {
             return;
         }
+        // This window may already have approved while another waits on beforeunload.
+        #[cfg(target_os = "linux")]
+        if super::quit::restarting() {
+            super::quit::cancel();
+            self.refuse_restart(super::tabs::FINISH_DOWNLOADS, tx);
+        }
         self.download_dialog_open = true;
         let directory = self
             .download_directory_with(&self.settings_of(owner))
