@@ -709,6 +709,7 @@ impl super::AppState {
             return true;
         }
         self.download_dialog_open
+            || self.browser.choosing_download_path()
             || self.browser.any_unfinished_downloads()
             || crate::profiles::opened().is_some_and(|host| host.any_unfinished_downloads())
     }

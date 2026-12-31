@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use super::{Browser, Error};
 use crate::engine::{ClearReply, Command, DownloadAction, Engine, SessionCommand, ViewCommand};
-use crate::tab::TabId;
+use crate::tab::{Tab, TabId};
 use elaris_core::context::{ContainerId, ProfileId};
 use elaris_core::downloads::DownloadList;
 use elaris_core::downloads::{
@@ -201,6 +201,18 @@ impl Browser {
         self.downloads_owner
     }
 
+    fn download_pages(&self) -> impl Iterator<Item = &Tab> {
+        self.tabs
+            .iter()
+            .chain(self.peek.as_ref().map(|peek| peek.page.as_ref()))
+            .chain(self.sidebar_pages())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn choosing_download_path(&self) -> bool {
+        self.engine_error.is_none() && self.download_pages().any(Tab::choosing_download_path)
+    }
+
     /// Request IDs increase across views. Present the oldest eligible request even when its
     /// tab arrived from another window, keeping background profiles' filenames out of sight.
     pub(crate) fn take_download_prompt(&mut self) -> Option<(ProfileId, String, DownloadReply)> {
@@ -210,10 +222,7 @@ impl Browser {
         let active = self.active_tab().map(crate::tab::Tab::profile);
         let mut pending = false;
         let next = self
-            .tabs
-            .iter()
-            .chain(self.peek.as_ref().map(|peek| peek.page.as_ref()))
-            .chain(self.sidebar_pages())
+            .download_pages()
             .filter_map(|page| {
                 let request = page.engine.download_prompts.front()?.0;
                 pending = true;

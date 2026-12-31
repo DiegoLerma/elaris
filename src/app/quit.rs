@@ -77,12 +77,17 @@ pub(super) fn restarting() -> bool {
     })
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn cancel_for_download(state: &mut AppState, tx: &mut Tx) {
+    cancel();
+    state.refuse_restart(super::tabs::FINISH_DOWNLOADS, tx);
+}
+
 pub(super) fn approved(state: &mut AppState, tx: &mut Tx) {
     // A window that already agreed to close can have started a transfer since.
     #[cfg(target_os = "linux")]
     if restarting() && state.any_unfinished_downloads() {
-        cancel();
-        state.refuse_restart(super::tabs::FINISH_DOWNLOADS, tx);
+        cancel_for_download(state, tx);
         return;
     }
     let finished = PENDING.with_borrow_mut(|pending| {
@@ -137,10 +142,68 @@ pub(super) fn cancel() {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::app::tabs::FINISH_DOWNLOADS;
+    use crate::engine::Update::{CloseDecision, DownloadPrompt};
+    use crate::engine::{Engine, FakeEngine};
     use crate::platform::linux::package_update::{Status as PackageStatus, with_test_status};
+    use crate::tab::TabId;
     use elaris_core::context::ProfileId;
     use elaris_core::downloads::{DownloadId, Status, Update};
     use std::path::PathBuf;
+
+    fn window_with_page() -> (AppState, FakeEngine, TabId) {
+        let mut state = AppState::new(Some("example.com"));
+        let (engine, fake) = Engine::fake();
+        state.browser.connect(engine);
+        let tab = state.browser.active_tab().unwrap().id();
+        state.browser.tab_mut(tab).unwrap().engine.pending_load = None;
+        (state, fake, tab)
+    }
+
+    #[test]
+    fn a_save_request_in_the_close_poll_blocks_restart_until_answered() {
+        let (mut state, fake, tab) = window_with_page();
+        let mut tx = Tx::default();
+        begin(Action::Restart, Some((&mut state, &mut tx)));
+        assert!(waiting_for(state.window_id));
+        fake.updates.send(CloseDecision(tab, true)).unwrap();
+        fake.updates
+            .send(DownloadPrompt(tab, 1, "report.pdf".into()))
+            .unwrap();
+        let polled = state.browser.poll();
+        state.poll_tab_close(&polled, &mut tx);
+        assert!(!pending());
+        assert_eq!(
+            state.toasts.shown.last().unwrap().toast.message,
+            FINISH_DOWNLOADS
+        );
+        assert!(!state.update_can_restart(&mut tx));
+        let (_, _, reply) = state.browser.take_download_prompt().unwrap();
+        reply.send(None);
+        assert!(state.update_can_restart(&mut tx));
+    }
+
+    #[test]
+    fn a_save_request_behind_a_picker_in_an_approved_window_cancels_only_restart() {
+        for action in [Action::Quit, Action::Restart] {
+            let (mut state, fake, tab) = window_with_page();
+            let mut tx = Tx::default();
+            let other = state.window_id + 1;
+            PENDING.set(Some(Pending {
+                action,
+                windows: HashSet::from([other]),
+            }));
+            tx.open_file(Default::default(), |_: &mut AppState, _, _| {});
+            fake.updates
+                .send(DownloadPrompt(tab, 1, "report.pdf".into()))
+                .unwrap();
+            let mut polled = state.browser.poll();
+            state.poll_download_prompts(&mut polled, &mut tx);
+            assert_eq!(waiting_for(other), action == Action::Quit);
+            assert!(!state.download_dialog_open);
+            cancel();
+        }
+    }
 
     #[test]
     fn a_save_dialog_blocks_restart_but_does_not_cancel_an_ordinary_quit() {

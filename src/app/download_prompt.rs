@@ -14,6 +14,11 @@ impl AppState {
             self.toasts.show(tx, message);
             tx.announce(message, LiveRegion::Polite);
         }
+        // A window that already approved can receive a request while another picker is busy.
+        #[cfg(target_os = "linux")]
+        if super::quit::restarting() && self.browser.choosing_download_path() {
+            super::quit::cancel_for_download(self, tx);
+        }
         if self.download_dialog_open || tx.file_dialog_busy() {
             return;
         }
@@ -39,8 +44,7 @@ impl AppState {
         // This window may already have approved while another waits on beforeunload.
         #[cfg(target_os = "linux")]
         if super::quit::restarting() {
-            super::quit::cancel();
-            self.refuse_restart(super::tabs::FINISH_DOWNLOADS, tx);
+            super::quit::cancel_for_download(self, tx);
         }
         self.download_dialog_open = true;
         let directory = self
