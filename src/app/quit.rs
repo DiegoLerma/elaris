@@ -68,15 +68,19 @@ pub(crate) fn begin(action: Action, current: Option<(&mut AppState, &mut Tx)>) {
     }
 }
 
-pub(super) fn approved(state: &mut AppState, tx: &mut Tx) {
-    // A window that already agreed to close can have started a transfer since.
-    #[cfg(target_os = "linux")]
-    if PENDING.with_borrow(|pending| {
+#[cfg(target_os = "linux")]
+pub(super) fn restarting() -> bool {
+    PENDING.with_borrow(|pending| {
         pending
             .as_ref()
             .is_some_and(|p| p.action == Action::Restart)
-    }) && state.any_unfinished_downloads()
-    {
+    })
+}
+
+pub(super) fn approved(state: &mut AppState, tx: &mut Tx) {
+    // A window that already agreed to close can have started a transfer since.
+    #[cfg(target_os = "linux")]
+    if restarting() && state.any_unfinished_downloads() {
         cancel();
         state.refuse_restart(super::tabs::FINISH_DOWNLOADS, tx);
         return;
@@ -137,6 +141,23 @@ mod tests {
     use elaris_core::context::ProfileId;
     use elaris_core::downloads::{DownloadId, Status, Update};
     use std::path::PathBuf;
+
+    #[test]
+    fn a_save_dialog_blocks_restart_but_does_not_cancel_an_ordinary_quit() {
+        let mut state = AppState::new(Some("example.com"));
+        state.download_dialog_open = true;
+        let mut tx = Tx::default();
+        assert!(!state.update_can_restart(&mut tx));
+        for action in [Action::Quit, Action::Restart] {
+            PENDING.set(Some(Pending {
+                action,
+                windows: HashSet::from([state.window_id, state.window_id + 1]),
+            }));
+            approved(&mut state, &mut tx);
+            assert_eq!(pending(), action == Action::Quit);
+            cancel();
+        }
+    }
 
     #[test]
     fn download_started_in_previously_approved_window_blocks_final_restart() {

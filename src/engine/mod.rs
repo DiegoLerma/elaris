@@ -87,6 +87,12 @@ pub(crate) fn forget_deleted_profile(profile: ProfileId) {
     }
 }
 
+/// The engine records transfers before their updates reach the windows' download lists.
+#[cfg(all(target_os = "linux", feature = "ladybird-bridge"))]
+pub(crate) fn has_active_transfers() -> bool {
+    matches!(PROCESS_ENGINE.get(), Some(Ok((_, engine))) if engine.updates.transfers.active())
+}
+
 /// Waits for the engine to stop and save, for a bounded time, then runs `last`. Call it as the
 /// process ends, once every window has gone.
 pub(crate) fn finish(last: impl FnOnce()) {
@@ -440,6 +446,8 @@ impl Drop for CommandBatch<'_> {
 pub(crate) type ExtensionIcons = Arc<HashMap<String, Pixels>>;
 
 struct SharedUpdates {
+    #[cfg(feature = "ladybird-bridge")]
+    transfers: thread::Transfers,
     tab_memory: tab_memory::TabMemory,
     extension_icons: Mutex<ExtensionIcons>,
     extension_bindings: Mutex<Option<elaris::ladybird::ExtensionBindings>>,
@@ -1289,6 +1297,8 @@ impl Engine {
             application: false,
             generation: Arc::default(),
             updates: Arc::new(SharedUpdates {
+                #[cfg(feature = "ladybird-bridge")]
+                transfers: Default::default(),
                 tab_memory: Default::default(),
                 extension_icons: Mutex::default(),
                 extension_bindings: Mutex::default(),

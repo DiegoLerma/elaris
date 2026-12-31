@@ -2,7 +2,6 @@
 
 //! The engine thread: starting it, its loop, and finishing it as the process exits.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -123,6 +122,7 @@ pub(super) fn start<B: Backend>(
     let (sender, updates) = channel();
     let wake = Wake::default();
     let updates = Arc::new(SharedUpdates {
+        transfers: Default::default(),
         tab_memory: Default::default(),
         extension_icons: Mutex::default(),
         extension_bindings: Mutex::default(),
@@ -178,7 +178,7 @@ fn run<B: Backend>(
     notify: Notify,
     mut startup: super::backend::Startup,
 ) {
-    let transfers = Transfers::default();
+    let transfers = &shared.transfers;
     let report = |mut update| {
         shared.tab_memory.reported(&mut update);
         transfers.reported(&update);
@@ -222,7 +222,7 @@ fn run<B: Backend>(
                         &mut runtime,
                         commands,
                         generation,
-                        &transfers,
+                        transfers,
                         &slot,
                         wake,
                         &report,
@@ -270,14 +270,27 @@ fn run<B: Backend>(
 }
 
 /// The transfers the running engine took on and has not finished, with the last it said of each.
+type ActiveTransfers = BTreeMap<DownloadId, (ContextKey, Option<DownloadUpdate>)>;
+
 #[derive(Default)]
-struct Transfers(RefCell<BTreeMap<DownloadId, (ContextKey, Option<DownloadUpdate>)>>);
+pub(super) struct Transfers(Mutex<ActiveTransfers>);
 
 impl Transfers {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ActiveTransfers> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn active(&self) -> bool {
+        !self.lock().is_empty()
+    }
+
     /// Notes a transfer the engine is about to be asked for.
     fn asked(&self, command: &Command) {
         if let Some(Update::DownloadStartFailed(id, _, key)) = refusal(command) {
-            self.0.borrow_mut().insert(id, (key, None));
+            self.lock().insert(id, (key, None));
         }
     }
 
@@ -285,14 +298,14 @@ impl Transfers {
         match update {
             Update::Download(id, update, key) if update.status.is_active() => {
                 let known = (*key, Some(update.clone()));
-                self.0.borrow_mut().insert(*id, known);
+                self.lock().insert(*id, known);
             }
             Update::Download(id, ..) | Update::DownloadStartFailed(id, ..) => {
-                self.0.borrow_mut().remove(id);
+                self.lock().remove(id);
             }
             Update::PrivateDownloadsForgotten(profile) => {
                 let forgotten = ContextKey::Private(*profile);
-                self.0.borrow_mut().retain(|_, (key, _)| *key != forgotten);
+                self.lock().retain(|_, (key, _)| *key != forgotten);
             }
             _ => {}
         }
@@ -301,7 +314,9 @@ impl Transfers {
     /// Fails what the engine that has just gone left unfinished, which nothing else reports, and
     /// notes in `interrupted` what the next one may resume.
     fn fail(&self, interrupted: &Interrupted, report: &impl Fn(Update)) {
-        for (id, (key, last)) in self.0.take() {
+        // Reporting each failure can lock the transfer list again.
+        let unfinished = std::mem::take(&mut *self.lock());
+        for (id, (key, last)) in unfinished {
             report(match last {
                 Some(last) => {
                     interrupted.insert(key, id, &last);
@@ -452,6 +467,7 @@ fn serve<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
@@ -528,7 +544,13 @@ mod tests {
                         let request = Request::new("https://example.com/asked.zip");
                         engine.send(Command::StartDownload(script.asked.unwrap(), request));
                     }
-                    2 => {}
+                    2 => {
+                        #[cfg(target_os = "linux")]
+                        assert!(
+                            engine.updates.transfers.active(),
+                            "download update still queued"
+                        );
+                    }
                     3 => return Err("died".to_owned()),
                     _ => engine.shut_down(),
                 }
@@ -602,6 +624,8 @@ mod tests {
         let cookies = SCRIPT.with_borrow(|script| script.restored_cookies.clone());
         assert_eq!(cookies, [false, false, true]);
         assert_eq!(engine.restarts(), 2);
+        #[cfg(target_os = "linux")]
+        assert!(!engine.updates.transfers.active());
         let restored = DownloadUpdate {
             status: Status::Paused,
             ..transfer(Status::Downloading)
@@ -657,7 +681,7 @@ mod tests {
             transfers.reported(&Update::Download(id, transfer(Status::Downloading), key));
         }
         transfers.reported(&Update::PrivateDownloadsForgotten(work));
-        assert!(!transfers.0.borrow().contains_key(&ids[0]));
+        assert!(!transfers.lock().contains_key(&ids[0]));
 
         let told = RefCell::new(Vec::new());
         transfers.fail(&Interrupted::default(), &|update| {
