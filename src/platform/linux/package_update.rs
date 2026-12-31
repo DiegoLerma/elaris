@@ -162,12 +162,16 @@ impl Package {
     /// A complete build on disk other than the running one.
     fn inspect(&self) -> Option<Fingerprint> {
         let found = self.fingerprint()?;
-        let complete = || {
-            ["bin", "lib", "libexec", "share/Lagom"]
-                .iter()
-                .all(|path| scan(&self.prefix.join(path)) == Some(true))
-        };
-        (self.baseline != Some(found) && complete()).then_some(found)
+        if self.baseline == Some(found) {
+            return None;
+        }
+        for path in ["bin", "lib", "libexec", "share/Lagom"] {
+            let library_uid = (path == "lib").then_some(self.uid);
+            if !scan(&self.prefix.join(path), library_uid)? {
+                return None;
+            }
+        }
+        Some(found)
     }
 
     fn check(&self) {
@@ -403,30 +407,50 @@ fn is_package_temp_name(name: &str) -> bool {
     })
 }
 
-/// Whether `directory` holds any file, or `None` if it can't be read or is still being unpacked.
-fn scan(directory: &Path) -> Option<bool> {
+/// Whether the tree holds a file, or `None` while unreadable or unpacking. Only lib/ must
+/// contain the FFmpeg SONAMEs that Ladybird loads at runtime, directly in that directory.
+fn scan(directory: &Path, library_uid: Option<u32>) -> Option<bool> {
+    const FFMPEG: [&str; 3] = ["libavcodec", "libavutil", "libswresample"];
+    let mut found = [false; FFMPEG.len()];
     let mut has_file = false;
     for entry in fs::read_dir(directory).ok()? {
         let entry = entry.ok()?;
-        if entry.file_name().to_str().is_some_and(is_package_temp_name) {
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or_default();
+        if is_package_temp_name(name) {
             return None;
         }
         let kind = entry.file_type().ok()?;
         if kind.is_dir() {
-            has_file |= scan(&entry.path())?;
+            has_file |= scan(&entry.path(), None)?;
         } else if kind.is_file() {
+            if let Some(uid) = library_uid
+                && let Some((library, major)) = name.split_once("-ladybird.so.")
+                && !major.is_empty()
+                && major.bytes().all(|b| b.is_ascii_digit())
+                && let Some(index) = FFMPEG.iter().position(|&lib| lib == library)
+            {
+                stamp(&entry.path(), uid, false, 0o444)?;
+                found[index] = true;
+            }
             has_file = true;
         } else {
             return None;
         }
     }
-    Some(has_file)
+    Some(has_file && (library_uid.is_none() || !found.contains(&false)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    const BUNDLED_FFMPEG: [&str; 3] = [
+        "libavcodec-ladybird.so.63",
+        "libavutil-ladybird.so.61",
+        "libswresample-ladybird.so.6",
+    ];
 
     fn current_uid() -> u32 {
         fs::metadata(".").unwrap().uid()
@@ -459,6 +483,9 @@ mod tests {
             b"old-bridge",
             0o644,
         );
+        for library in BUNDLED_FFMPEG {
+            write_file(&root.join("lib").join(library), b"ffmpeg", 0o644);
+        }
         for helper in ["render", "media", "net", "hub"] {
             write_file(
                 &root.join(format!("libexec/ladybird-{helper}")),
@@ -515,6 +542,45 @@ mod tests {
         assert!(!is_package_temp_name("liblagom-web.so.0"));
         assert!(!is_package_temp_name("foo;short"));
         assert!(!is_package_temp_name("foo;zzzzzzzz"));
+    }
+
+    #[test]
+    fn requires_each_bundled_ffmpeg_soname_before_restart() {
+        let (dir, package) = make_package();
+        let lib = dir.path().join("lib");
+        replace_file(&package.executable(), b"upgrade", 0o755);
+        for library in BUNDLED_FFMPEG {
+            let path = lib.join(library);
+            fs::remove_file(&path).unwrap();
+            assert_eq!(package.inspect(), None, "missing {library}");
+            let next = path.with_extension("100");
+            write_file(&next, b"new-ffmpeg", 0o755);
+            assert!(package.inspect().is_some(), "new major for {library}");
+        }
+    }
+
+    #[test]
+    fn only_safe_top_level_ffmpeg_sonames_count() {
+        let (dir, package) = make_package();
+        let lib = dir.path().join("lib");
+        replace_file(&package.executable(), b"upgrade", 0o755);
+        let codec = lib.join(BUNDLED_FFMPEG[0]);
+        fs::create_dir(lib.join("nested")).unwrap();
+        fs::rename(&codec, lib.join("nested").join(BUNDLED_FFMPEG[0])).unwrap();
+        for name in [
+            "libavcodec.so.63",
+            "libavcodec-ladybird.so",
+            "libavcodec-ladybird.so.63.1.102",
+            "libavcodec-ladybird.so.bad",
+        ] {
+            write_file(&lib.join(name), b"other", 0o644);
+        }
+        assert_eq!(package.inspect(), None);
+        write_file(&codec, b"writable", 0o666);
+        assert_eq!(package.inspect(), None);
+        fs::remove_file(&codec).unwrap();
+        symlink(lib.join("libavcodec.so.63"), &codec).unwrap();
+        assert_eq!(package.inspect(), None);
     }
 
     #[test]
