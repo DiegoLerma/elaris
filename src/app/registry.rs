@@ -42,14 +42,25 @@ pub(super) fn app_handles() -> HashMap<u64, elaris_ui::AppHandle<AppState>> {
 
 /// Rune sends a launch to the oldest listener, which can be a mini or private window.
 #[cfg(target_os = "linux")]
-pub(super) fn ordinary_handle() -> Option<elaris_ui::AppHandle<AppState>> {
+fn ordinary_window_id() -> Option<u64> {
     APP_HANDLES.with_borrow(|handles| {
         handles
-            .iter()
-            .filter(|&(&id, _)| !is_mini_window(id) && !is_private_window(id))
-            .min_by_key(|&(&id, _)| id)
-            .map(|(_, handle)| handle.clone())
+            .keys()
+            .copied()
+            .filter(|&id| !is_mini_window(id) && !is_private_window(id))
+            .min()
     })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn ordinary_handle() -> Option<elaris_ui::AppHandle<AppState>> {
+    let id = ordinary_window_id()?;
+    APP_HANDLES.with_borrow(|handles| handles.get(&id).cloned())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn ordinary_native_window() -> Option<elaris_ui::WindowHandle> {
+    native_window(ordinary_window_id()?)
 }
 
 pub(crate) fn with_performance_recorder<R>(

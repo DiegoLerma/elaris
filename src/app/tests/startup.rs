@@ -47,6 +47,30 @@ fn forwarded_arguments_leave_an_older_mini_window_on_its_original_page() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn forwarded_launch_without_a_page_selects_only_a_regular_window() {
+    let private = AppState::new_private_window();
+    let mut mini = AppState::new(Some("mini.example"));
+    mini.make_mini();
+    let regular = AppState::new_window();
+    for state in [&private, &mini, &regular] {
+        let app = elaris_ui::App::new(crate::app_spec(AppState::new_window, state.is_mini()));
+        register_app_handle(state.window_id, app.handle());
+        let spec = elaris_ui::WindowSpec::from_app(state.window_id.to_string(), app);
+        register_window(state.window_id, elaris_ui::open_window(spec));
+    }
+    assert_eq!(
+        registry::ordinary_native_window().unwrap().key(),
+        regular.window_id.to_string()
+    );
+    for state in [&regular, &mini] {
+        unregister_window(state.window_id);
+        assert!(registry::ordinary_native_window().is_none());
+    }
+    unregister_window(private.window_id);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn forwarded_web_links_are_left_to_the_url_hook() {
     let mut state = AppState::new(Some("start.example"));
     for input in [

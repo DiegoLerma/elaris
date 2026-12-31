@@ -894,7 +894,11 @@ impl AppState {
     ) {
         // Registering on_open_args also takes over launches without a page from on_reopen.
         let Some(input) = launch.args.first().and_then(|arg| arg.to_str()) else {
-            super::reopen_or_create_window();
+            if let Some(window) = super::registry::ordinary_native_window() {
+                window.open();
+            } else {
+                crate::open_browser_window();
+            }
             return;
         };
         // Rune independently delivers these to on_open_url, including its validation and Space rules.
