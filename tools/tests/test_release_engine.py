@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -41,11 +42,48 @@ class MacBundleIcons(unittest.TestCase):
 
 
 class LadybirdPin(unittest.TestCase):
-    def test_pinned_engine_has_been_audited(self):
-        pin = subprocess.check_output(
+    def _pin(self) -> str:
+        return subprocess.check_output(
             ["git", "rev-parse", "HEAD:vendor/ladybird"], cwd=native.ROOT, text=True,
         ).strip()
-        self.assertEqual(pin, native.AUDITED_PIN, "Audit mutable Ladybird inputs as described in docs/release.md")
+
+    def test_pinned_engine_has_been_audited(self):
+        self.assertEqual(self._pin(), native.AUDITED_PIN, "Audit mutable Ladybird inputs as described in docs/release.md")
+
+    def test_pinned_engine_has_verified_pgo_profiles(self):
+        pin = self._pin()
+        pgo_root = native.ROOT / "tools" / "pgo"
+        pin_dirs = sorted(path.name for path in pgo_root.iterdir() if path.is_dir())
+        self.assertEqual(
+            pin_dirs,
+            [pin],
+            "Update tools/pgo/<pin>/ to match vendor/ladybird as described in docs/release.md",
+        )
+        pin_dir = pgo_root / pin
+        expected_targets = {"linux-aarch64.zip", "linux-x86_64.zip", "macos-arm64.zip"}
+        self.assertEqual(
+            {path.name for path in pin_dir.iterdir()},
+            expected_targets | {"SHA256SUMS"},
+        )
+
+        checksums: dict[str, str] = {}
+        for line in (pin_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            digest, separator, filename = line.partition("  ")
+            self.assertEqual(separator, "  ", f"Invalid SHA256SUMS line: {line}")
+            self.assertEqual(len(digest), 64, f"Invalid SHA-256 digest for {filename}")
+            self.assertTrue(all(ch in "0123456789abcdef" for ch in digest), f"Non-hex SHA-256 digest for {filename}")
+            self.assertNotIn(filename, checksums, f"Duplicate SHA256SUMS entry for {filename}")
+            checksums[filename] = digest
+        self.assertEqual(set(checksums), expected_targets)
+
+        for filename, expected_digest in sorted(checksums.items()):
+            archive = pin_dir / filename
+            self.assertEqual(native._hash(archive), expected_digest, f"SHA-256 mismatch for {filename}")
+            with zipfile.ZipFile(archive) as bundle:
+                info = bundle.getinfo("ladybird.profdata")
+                self.assertGreater(info.file_size, 0, f"Empty ladybird.profdata in {filename}")
 
 
 class ExactReleaseEngine(unittest.TestCase):
