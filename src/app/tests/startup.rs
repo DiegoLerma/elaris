@@ -18,6 +18,7 @@ fn forwarded_launch_opens_the_same_page_as_a_cold_start() {
     for input in [
         "example.com",
         "https://example.com/a b",
+        "https://alice@example.com/a b",
         "file:///tmp/page.html",
         "/tmp/my page.html",
         "test query",
@@ -130,7 +131,11 @@ fn forwarded_web_links_follow_space_rules_once() {
 #[cfg(target_os = "linux")]
 #[test]
 fn forwarded_invalid_web_hosts_show_an_error_without_opening_a_tab() {
-    for input in ["https://bad host", "https:///path"] {
+    for input in [
+        "https://bad host",
+        "https:///path",
+        "https://bad\thost.example/",
+    ] {
         let mut state = AppState::new(Some("start.example"));
         let mut tx = Tx::default();
         state.open_launch_args(forwarded_args(&[input]), &mut tx);

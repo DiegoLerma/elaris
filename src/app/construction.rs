@@ -911,7 +911,9 @@ impl AppState {
         // The address bar accepts spaces in paths, but an invalid host must not open a tab.
         let trimmed = input.trim();
         if let Some(authority) = super::mini::web_authority(trimmed)
-            && (authority.is_empty() || crate::browser::web_address(trimmed).is_none())
+            && (authority.is_empty()
+                || trimmed.chars().any(char::is_control)
+                || reqwest::Url::parse(trimmed).is_err())
         {
             self.toasts.show(tx, "Invalid web address");
             return;
