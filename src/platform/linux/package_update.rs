@@ -26,11 +26,13 @@ type Fingerprint = [Stamp; TRACKED.len()];
 
 /// What identifies a build, as path, whether it is a directory and required mode. The executable
 /// comes first. Directory times reveal replaced files that are not listed themselves.
-const TRACKED: [(&str, bool, u32); 8] = [
+const TRACKED: [(&str, bool, u32); 10] = [
     ("bin/elaris", false, 0o555),
     ("lib/libelaris_ladybird.so", false, 0o444),
     ("libexec/ladybird-render", false, 0o555),
     ("libexec/ladybird-media", false, 0o555),
+    ("libexec/ladybird-net", false, 0o555),
+    ("libexec/ladybird-hub", false, 0o555),
     ("bin", true, 0o555),
     ("lib", true, 0o555),
     ("libexec", true, 0o555),
@@ -178,14 +180,12 @@ impl Package {
 
     fn watch(&self) {
         loop {
-            let settling = self.watcher().pending.is_some();
-            if settling {
-                // Not cut short by a nudge, so that the package manager gets the whole interval.
-                thread::sleep(SETTLE_INTERVAL);
-            } else {
-                thread::park_timeout(POLL_INTERVAL);
+            if self.watcher().pending.is_none() {
+                thread::park_timeout(POLL_INTERVAL - SETTLE_INTERVAL);
             }
             self.check();
+            // Focus changes can wake a parked thread, but never shorten the settling interval.
+            thread::sleep(SETTLE_INTERVAL);
         }
     }
 
@@ -411,7 +411,14 @@ fn scan(directory: &Path) -> Option<bool> {
         if entry.file_name().to_str().is_some_and(is_package_temp_name) {
             return None;
         }
-        has_file |= !entry.file_type().ok()?.is_dir() || scan(&entry.path())?;
+        let kind = entry.file_type().ok()?;
+        if kind.is_dir() {
+            has_file |= scan(&entry.path())?;
+        } else if kind.is_file() {
+            has_file = true;
+        } else {
+            return None;
+        }
     }
     Some(has_file)
 }
@@ -452,8 +459,13 @@ mod tests {
             b"old-bridge",
             0o644,
         );
-        write_file(&root.join("libexec/ladybird-render"), b"old-render", 0o755);
-        write_file(&root.join("libexec/ladybird-media"), b"old-media", 0o755);
+        for helper in ["render", "media", "net", "hub"] {
+            write_file(
+                &root.join(format!("libexec/ladybird-{helper}")),
+                b"helper",
+                0o755,
+            );
+        }
         write_file(
             &root.join("share/Lagom/ladybird/about.html"),
             b"<p>ok</p>",
@@ -550,6 +562,8 @@ mod tests {
         for required in [
             ("libexec/ladybird-render", 0o755),
             ("libexec/ladybird-media", 0o755),
+            ("libexec/ladybird-net", 0o755),
+            ("libexec/ladybird-hub", 0o755),
             ("lib/libelaris_ladybird.so", 0o644),
             ("share/Lagom/ladybird/about.html", 0o644),
         ] {

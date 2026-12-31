@@ -746,6 +746,9 @@ impl super::AppState {
         if let Some(id) = self.package_update_toast.take() {
             return self.toasts.dismiss(id);
         }
+        if self.toasts.shown.len() >= crate::toast::MAX_VISIBLE {
+            return false;
+        }
         let toast = crate::toast::Toast::new("Elaris needs a restart")
             .icon(&crate::ui::icons::RELOAD)
             .detail("Restarting closes private windows")
