@@ -32,8 +32,6 @@ static FIRST_UI_FRAME_DRAWN: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     startup_perf::start();
-    #[cfg(target_os = "linux")]
-    platform::linux::package_update::capture_installation();
     // Direct development launches bypass macOS bundle handoff. Keep independent
     // data directories available for side-by-side runs.
     #[cfg(all(target_os = "macos", debug_assertions, feature = "ladybird-bridge"))]
@@ -52,6 +50,8 @@ fn main() {
     if let Some(page) = elaris_ui::extra_args().first() {
         elaris_ui::claim_launch_url(page);
     }
+    #[cfg(target_os = "linux")]
+    platform::linux::package_update::capture_installation();
     elaris_ui::fast_exit(finish_shutdown);
     #[cfg(all(target_os = "macos", feature = "sparkle-test-feed", not(test)))]
     if std::env::args_os()
