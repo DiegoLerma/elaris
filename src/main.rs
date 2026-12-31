@@ -308,6 +308,8 @@ fn configure_app(app: App<app::AppState>, onboarding: bool) -> App<app::AppState
             });
         })
     };
+    #[cfg(target_os = "linux")]
+    let app = app.on_open_args(app::AppState::open_launch_args);
     app.modifier_keys()
         .on_frame_drawn(|_| {
             perf::frame_drawn();
@@ -477,11 +479,17 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let test_name = "tests::linux_single_instance_hands_off_and_releases_per_data_dir";
 
-        let mut holder = Command::new(&exe)
-            .args(["--exact", test_name, "--nocapture"])
-            .env(ROLE, "holder")
-            .env("XDG_RUNTIME_DIR", &runtime_dir)
-            .env("ELARIS_DATA_DIR", &data_a)
+        let child = |role: &str, data: &Path| {
+            let mut command = Command::new(&exe);
+            command
+                .args(["--exact", test_name, "--nocapture"])
+                .env(ROLE, role)
+                .env("XDG_RUNTIME_DIR", &runtime_dir)
+                .env("ELARIS_DATA_DIR", data)
+                .env_remove("ELARIS_LADYBIRD_PROFILE_DIR");
+            command
+        };
+        let mut holder = child("holder", &data_a)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -517,35 +525,20 @@ mod tests {
             "holder must bind the single-instance socket"
         );
 
-        let contender = Command::new(&exe)
-            .args(["--exact", test_name, "--nocapture", "https://example.com/"])
-            .env(ROLE, "contender")
-            .env("XDG_RUNTIME_DIR", &runtime_dir)
-            .env("ELARIS_DATA_DIR", &data_a)
+        let contender = child("contender", &data_a)
+            .arg("https://example.com/")
             .status()
             .unwrap();
         assert!(contender.success());
 
-        let independent = Command::new(&exe)
-            .args(["--exact", test_name, "--nocapture"])
-            .env(ROLE, "independent")
-            .env("XDG_RUNTIME_DIR", &runtime_dir)
-            .env("ELARIS_DATA_DIR", &data_b)
-            .status()
-            .unwrap();
+        let independent = child("independent", &data_b).status().unwrap();
         assert!(independent.success());
 
         drop(holder.stdin.take());
         assert!(holder.wait().unwrap().success());
         assert!(!socket.exists(), "release_instance must unlink the socket");
 
-        let reclaimed = Command::new(&exe)
-            .args(["--exact", test_name, "--nocapture"])
-            .env(ROLE, "independent")
-            .env("XDG_RUNTIME_DIR", &runtime_dir)
-            .env("ELARIS_DATA_DIR", &data_a)
-            .status()
-            .unwrap();
+        let reclaimed = child("independent", &data_a).status().unwrap();
         assert!(reclaimed.success());
     }
 }

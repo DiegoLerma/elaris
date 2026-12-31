@@ -279,14 +279,20 @@ fn destination(state: &AppState, url: &str) -> Option<AppState> {
     state.related_window(Some(url), false)
 }
 
+pub(super) fn web_url_rest(link: &str) -> Option<&str> {
+    let (scheme, rest) = link.split_once("://")?;
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")).then_some(rest)
+}
+
 /// The link as an http or https address, or None for anything else. It comes from outside the
 /// app, so nothing but a plain web address gets through.
 pub(super) fn web_address(link: &str) -> Option<String> {
     let link = link.trim();
-    let (scheme, rest) = link.split_once("://")?;
-    let web = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    (web && !host.is_empty() && !link.chars().any(|c| c.is_control() || c.is_whitespace()))
+    let host = web_url_rest(link)?
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    (!host.is_empty() && !link.chars().any(|c| c.is_control() || c.is_whitespace()))
         .then(|| link.to_owned())
 }
 

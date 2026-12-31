@@ -885,6 +885,30 @@ impl AppState {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_launch_args(
+        &mut self,
+        launch: elaris_ui::LaunchArgs,
+        tx: &mut elaris_ui::Tx,
+    ) {
+        // Registering on_open_args also takes over launches without a page from on_reopen.
+        let Some(input) = launch.args.first().and_then(|arg| arg.to_str()) else {
+            super::reopen_or_create_window();
+            return;
+        };
+        // Rune independently delivers these to on_open_url, including its validation and Space rules.
+        if super::mini::web_url_rest(input).is_some() {
+            return;
+        }
+        match self.open_start_argument(input) {
+            Ok(_) => super::focus_opened_tab(self, tx),
+            Err(error) => self.toasts.show(tx, error.to_string()),
+        }
+        if let Some(window) = super::native_window(self.window_id) {
+            window.open();
+        }
+    }
+
     /// Opens the page or search given on the command line, read as the address bar reads what is
     /// typed into it.
     fn open_start_argument(&mut self, start: &str) -> Result<TabId, crate::browser::Error> {

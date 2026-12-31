@@ -5,6 +5,44 @@ use crate::omnibox;
 use crate::storage::Paths;
 use elaris_ui::Mods;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn forwarded_launch_opens_the_same_page_as_a_cold_start() {
+    let mut state = AppState::new(Some("start.example"));
+    let mut tx = Tx::default();
+    for input in [
+        "example.com",
+        "file:///tmp/page.html",
+        "/tmp/my page.html",
+        "test query",
+    ] {
+        let expected = AppState::new(Some(input));
+        let previous = state.browser.tabs().len();
+        state.open_launch_args(
+            elaris_ui::LaunchArgs::new(vec![input.into()], None),
+            &mut tx,
+        );
+        assert_eq!(state.browser.tabs().len(), previous + 1, "{input}");
+        assert_eq!(active_url(&state), active_url(&expected), "{input}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forwarded_web_links_are_left_to_the_url_hook() {
+    let mut state = AppState::new(Some("start.example"));
+    for input in [
+        "https://example.com",
+        "HTTP://example.com",
+        "https://bad host",
+    ] {
+        let launch = elaris_ui::LaunchArgs::new(vec![input.into()], None);
+        state.open_launch_args(launch, &mut Tx::default());
+    }
+    assert_eq!(state.browser.tabs().len(), 1);
+    assert_eq!(active_url(&state), "https://start.example");
+}
+
 #[test]
 fn release_notes_open_in_front_without_replacing_or_duplicating_restored_tabs() {
     let saved = AppState::new(Some("https://example.test/")).session_snapshot();
