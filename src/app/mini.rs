@@ -17,6 +17,11 @@ use crate::ui::viewport::focus_key;
 pub(super) enum WindowStart {
     /// A web address another app asked to open.
     Url(String),
+    #[cfg(target_os = "linux")]
+    Routed {
+        url: String,
+        space: Box<elaris_session::spaces::Space>,
+    },
     Link {
         site: crate::tab::Site,
         url: String,
@@ -131,6 +136,20 @@ impl AppState {
         Self::build(None, false).into_mini(WindowStart::Url(url))
     }
 
+    #[cfg(target_os = "linux")]
+    fn routed_window(url: String, space: elaris_session::spaces::Space) -> Self {
+        let mut window = Self::build(None, false);
+        window.adopt_closed_pins();
+        window.open_start_page(None, None);
+        if window.address_error.is_none() {
+            window.window_start = Some(WindowStart::Routed {
+                url,
+                space: Box::new(space),
+            });
+        }
+        window
+    }
+
     /// Ladybird adopts the view in the opener's session. Its UI must use the same profile.
     pub(super) fn popup_window(&self, source: TabId, request: u64) -> Option<Self> {
         let profile = self.browser.page(source)?.profile();
@@ -177,6 +196,11 @@ pub(super) fn poll(state: &mut AppState, tx: &mut Tx) -> bool {
         return false;
     }
     match state.window_start.take() {
+        #[cfg(target_os = "linux")]
+        Some(WindowStart::Routed { url, space }) => {
+            state.route_link(&url, Some(&space), tx);
+            true
+        }
         Some(WindowStart::Url(url)) => {
             if state.browser.open_tab(&url).is_ok() {
                 tx.focus(focus_key(&state.browser), false);
@@ -244,12 +268,8 @@ pub(crate) fn open_external_url(state: &mut AppState, url: &str, tx: &mut Tx) {
             handle.update(move |state, tx| open_external_url(state, &url, tx));
             return;
         }
-        if state.has_link_space(&url) {
-            let mut window = AppState::build(None, false);
-            window.adopt_closed_pins();
-            window.launch_link = Some(url);
-            window.open_start_page(None, None);
-            crate::queue_browser_window(window, None);
+        if let Some(space) = state.link_space(&url) {
+            crate::queue_browser_window(AppState::routed_window(url, space), None);
             return;
         }
     }
@@ -319,6 +339,71 @@ mod tests {
     use crate::tab::TabSection;
     use elaris_session::Session;
     use elaris_session::internal::InternalPage;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_forwarded_link_keeps_the_mini_windows_space_across_profiles() {
+        use elaris_core::context::ProfileId;
+        let root = tempfile::tempdir().unwrap();
+        let host =
+            crate::profiles::host(crate::storage::Paths::for_profile_root(root.path())).unwrap();
+        let work = host.create("Work").unwrap();
+        let mut regular = AppState::new(None);
+        regular.represent_profile(work.raw()).unwrap();
+        regular
+            .browser
+            .create_space("Office", None, None, work)
+            .unwrap();
+        regular.set_start_space(Some(regular.browser.active_space()));
+        let mut mini = regular.empty_window_in(work).unwrap();
+        mini.make_mini();
+        mini.settings.link_routes = vec![("route.example".into(), "Office".into())];
+        crate::app::unregister_window(regular.window_id);
+
+        let url = "https://route.example/";
+        let mut window = AppState::routed_window(url.into(), mini.link_space(url).unwrap());
+        assert_eq!(window.window_profile(), ProfileId::DEFAULT);
+        assert_eq!(window.link_destination(url), None);
+        assert!(super::poll(&mut window, &mut elaris_ui::Tx::default()));
+        let page = window.browser.active_tab().unwrap();
+        assert_eq!(page.url, url);
+        assert_eq!(page.profile(), work);
+        assert_eq!(
+            window.browser.spaces().get(page.space()).unwrap().name,
+            "Office"
+        );
+        crate::app::unregister_window(window.window_id);
+        crate::app::unregister_window(mini.window_id);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_forwarded_link_cannot_open_in_a_replacement_space_with_the_same_name() {
+        use elaris_core::context::ProfileId;
+        let mut regular = AppState::new(None);
+        let office = regular
+            .browser
+            .create_space("Office", None, None, ProfileId::DEFAULT)
+            .unwrap();
+        regular.publish_spaces();
+        let mut mini = regular.empty_related_window().unwrap();
+        mini.make_mini();
+        mini.settings.link_routes = vec![("route.example".into(), "Office".into())];
+        let url = "https://route.example/";
+        let mut window = AppState::routed_window(url.into(), mini.link_space(url).unwrap());
+        regular.browser.delete_space(office).unwrap();
+        regular
+            .browser
+            .create_space("Office", None, None, ProfileId::DEFAULT)
+            .unwrap();
+        regular.publish_spaces();
+        assert!(super::poll(&mut window, &mut elaris_ui::Tx::default()));
+        assert!(window.browser.tabs().is_empty());
+        assert!(!window.toasts.shown.is_empty());
+        for state in [&window, &mini, &regular] {
+            crate::app::unregister_window(state.window_id);
+        }
+    }
 
     #[test]
     fn mini_window_has_no_sidebar_address_bar_or_saved_session() {
