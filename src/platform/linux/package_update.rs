@@ -471,10 +471,6 @@ mod tests {
         "libswresample-ladybird.so.6",
     ];
 
-    fn current_uid() -> u32 {
-        fs::metadata(".").unwrap().uid()
-    }
-
     fn write_file(path: &Path, content: &[u8], mode: u32) {
         fs::write(path, content).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -517,7 +513,8 @@ mod tests {
             b"<p>ok</p>",
             0o644,
         );
-        let mut package = Package::new("APT", root.to_path_buf(), current_uid());
+        let mut package =
+            Package::new("APT", root.to_path_buf(), fs::metadata(root).unwrap().uid());
         package.baseline = package.fingerprint();
         assert!(package.baseline.is_some(), "valid initial tree");
         (dir, package)
@@ -682,9 +679,10 @@ mod tests {
         // Wrong owner uid is rejected.
         fs::remove_file(root.join("bin/elaris")).unwrap();
         replace_file(&root.join("bin/elaris"), b"new-binary-2", 0o755);
-        package.uid = package.uid.wrapping_add(1);
+        let owner = package.uid;
+        package.uid = owner.wrapping_add(1);
         assert_eq!(package.inspect(), None);
-        package.uid = current_uid();
+        package.uid = owner;
         assert!(package.inspect().is_some());
     }
 
