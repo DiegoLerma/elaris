@@ -7,6 +7,7 @@
 //! `ladybird-media`) can then launch against mismatched shared libraries until the browser
 //! restarts. The on-disk checks are a best-effort consistency guard, not a package-manager lock.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -20,12 +21,18 @@ const POLL_INTERVAL: Duration = Duration::from_secs(30);
 const SETTLE_INTERVAL: Duration = Duration::from_secs(5);
 const ROOT_UID: u32 = 0;
 
-/// Device, inode, size and modification time of one entry.
-type Stamp = (u64, u64, u64, i64, i64);
-type Fingerprint = [Stamp; TRACKED.len()];
+/// Device, inode, size, modification time and change time of one entry.
+type Stamp = (u64, u64, u64, i64, i64, i64, i64);
+type Tracked = [Stamp; TRACKED.len()];
 
-/// What identifies a build, as path, whether it is a directory and required mode. The executable
-/// comes first. Directory times reveal replaced files that are not listed themselves.
+#[derive(Debug, Eq, PartialEq)]
+struct Fingerprint {
+    tracked: Tracked,
+    entries: BTreeMap<PathBuf, Stamp>,
+}
+
+/// Startup and poll paths, whether each is a directory and its required mode. The executable
+/// comes first. Directory times reveal replacements of immediate children.
 const TRACKED: [(&str, bool, u32); 10] = [
     ("bin/elaris", false, 0o555),
     ("lib/libelaris_ladybird.so", false, 0o444),
@@ -121,7 +128,7 @@ struct Package {
     prefix: PathBuf,
     uid: u32,
     /// The tree at startup, unless it was already replaced by then.
-    baseline: Option<Fingerprint>,
+    baseline: Option<Tracked>,
     watcher: Mutex<Watcher>,
     thread: OnceLock<Option<Thread>>,
 }
@@ -136,7 +143,7 @@ fn package() -> Option<&'static Package> {
             let running = fs::metadata("/proc/self/exe").ok()?;
             let mut package = Package::new(manager, prefix.into(), ROOT_UID);
             package.baseline = package
-                .fingerprint()
+                .tracked()
                 .filter(|[exe, ..]| (exe.0, exe.1) == (running.dev(), running.ino()));
             Some(package)
         })
@@ -163,11 +170,11 @@ impl Package {
         self.prefix.join("bin/elaris")
     }
 
-    /// Identifies the build on disk, or `None` when any part is missing or unsafe to run.
-    fn fingerprint(&self) -> Option<Fingerprint> {
+    /// Check the fixed set of paths before walking a replacement and again before launching it.
+    fn tracked(&self) -> Option<Tracked> {
         stamp(&self.prefix, self.uid, true, 0o555)?;
         stamp(&self.prefix.join("share"), self.uid, true, 0o555)?;
-        let mut found = Fingerprint::default();
+        let mut found = Tracked::default();
         for (slot, (path, is_dir, mode)) in found.iter_mut().zip(TRACKED) {
             *slot = stamp(&self.prefix.join(path), self.uid, is_dir, mode)?;
         }
@@ -176,17 +183,18 @@ impl Package {
 
     /// A complete build on disk other than the running one.
     fn inspect(&self) -> Option<Fingerprint> {
-        let found = self.fingerprint()?;
-        if self.baseline == Some(found) {
+        let tracked = self.tracked()?;
+        if self.baseline == Some(tracked) {
             return None;
         }
+        let mut entries = BTreeMap::new();
         for path in ["bin", "lib", "libexec", "share/Lagom"] {
             let library_uid = (path == "lib").then_some(self.uid);
-            if !scan(&self.prefix.join(path), library_uid)? {
+            if !scan(&self.prefix.join(path), library_uid, &mut entries)? {
                 return None;
             }
         }
-        Some(found)
+        Some(Fingerprint { tracked, entries })
     }
 
     fn check(&self) {
@@ -267,7 +275,9 @@ impl Package {
     fn approved_command(&self) -> std::io::Result<Command> {
         let found = self.inspect();
         // A second upgrade may replace the executable while the resource tree is being scanned.
-        let unchanged = found.is_some() && self.fingerprint() == found;
+        let unchanged = found
+            .as_ref()
+            .is_some_and(|tree| self.tracked() == Some(tree.tracked));
         let watcher = self.watcher();
         if !watcher.restart.allows_handoffs() || !unchanged || found != watcher.confirmed {
             return Err(std::io::Error::other(
@@ -438,16 +448,23 @@ fn stamp(path: &Path, uid: u32, is_dir: bool, mode: u32) -> Option<Stamp> {
     } else {
         meta.is_file()
     };
-    let safe = meta.uid() == uid && meta.mode() & (0o7022 | mode) == mode;
-    (kind && safe).then(|| {
-        (
-            meta.dev(),
-            meta.ino(),
-            meta.len(),
-            meta.mtime(),
-            meta.mtime_nsec(),
-        )
-    })
+    (kind && safe_permissions(&meta, uid, mode)).then(|| metadata_stamp(&meta))
+}
+
+fn safe_permissions(meta: &fs::Metadata, uid: u32, mode: u32) -> bool {
+    meta.uid() == uid && meta.mode() & (0o7022 | mode) == mode
+}
+
+fn metadata_stamp(meta: &fs::Metadata) -> Stamp {
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    )
 }
 
 fn is_package_temp_name(name: &str) -> bool {
@@ -462,7 +479,11 @@ fn is_package_temp_name(name: &str) -> bool {
 
 /// Whether the tree holds a file, or `None` while unreadable or unpacking. Only lib/ must
 /// contain the FFmpeg SONAMEs that Ladybird loads at runtime, directly in that directory.
-fn scan(directory: &Path, library_uid: Option<u32>) -> Option<bool> {
+fn scan(
+    directory: &Path,
+    library_uid: Option<u32>,
+    entries: &mut BTreeMap<PathBuf, Stamp>,
+) -> Option<bool> {
     const FFMPEG: [&str; 3] = ["libavcodec", "libavutil", "libswresample"];
     let mut found = [false; FFMPEG.len()];
     let mut has_file = false;
@@ -473,23 +494,27 @@ fn scan(directory: &Path, library_uid: Option<u32>) -> Option<bool> {
         if is_package_temp_name(name) {
             return None;
         }
-        let kind = entry.file_type().ok()?;
-        if kind.is_dir() {
-            has_file |= scan(&entry.path(), None)?;
-        } else if kind.is_file() {
+        let path = entry.path();
+        let meta = entry.metadata().ok()?;
+        if meta.is_dir() {
+            has_file |= scan(&path, None, entries)?;
+        } else if meta.is_file() {
             if let Some(uid) = library_uid
                 && let Some((library, major)) = name.split_once("-ladybird.so.")
                 && !major.is_empty()
                 && major.bytes().all(|b| b.is_ascii_digit())
                 && let Some(index) = FFMPEG.iter().position(|&lib| lib == library)
             {
-                stamp(&entry.path(), uid, false, 0o444)?;
+                if !safe_permissions(&meta, uid, 0o444) {
+                    return None;
+                }
                 found[index] = true;
             }
             has_file = true;
         } else {
             return None;
         }
+        entries.insert(path, metadata_stamp(&meta));
     }
     Some(has_file && (library_uid.is_none() || !found.contains(&false)))
 }
@@ -549,7 +574,7 @@ mod tests {
         );
         let mut package =
             Package::new("APT", root.to_path_buf(), fs::metadata(root).unwrap().uid());
-        package.baseline = package.fingerprint();
+        package.baseline = package.tracked();
         assert!(package.baseline.is_some(), "valid initial tree");
         (dir, package)
     }
@@ -721,23 +746,60 @@ mod tests {
     }
 
     #[test]
+    fn nested_resources_must_settle_before_restart() {
+        let (dir, package) = make_package();
+        let about = dir.path().join("share/Lagom/ladybird/about.html");
+        replace_file(&package.executable(), b"upgrade", 0o755);
+        package.check();
+        replace_file(&about, b"<p>v2</p>", 0o644);
+        package.check();
+        assert_eq!(package.watcher().status(), Status::Idle);
+        package.check();
+        assert_eq!(package.advance_restart(false), RestartCheck::Ready);
+
+        fs::write(&about, b"<p>updated in place</p>").unwrap();
+        assert_eq!(package.advance_restart(true), RestartCheck::Updating);
+        package.check();
+        assert_eq!(package.advance_restart(false), RestartCheck::Updating);
+        package.check();
+        assert_eq!(package.advance_restart(false), RestartCheck::Ready);
+    }
+
+    #[test]
+    fn nested_resource_replacement_invalidates_an_approved_command() {
+        let (dir, package) = make_package();
+        replace_file(&package.executable(), b"upgrade", 0o755);
+        package.check();
+        package.check();
+        assert_eq!(package.advance_restart(false), RestartCheck::Ready);
+        assert_eq!(package.advance_restart(true), RestartCheck::Ready);
+        assert!(package.approved_command().is_ok());
+
+        let about = dir.path().join("share/Lagom/ladybird/about.html");
+        replace_file(&about, b"<p>v2</p>", 0o644);
+        assert!(package.approved_command().is_err());
+    }
+
+    #[test]
     fn watcher_waits_for_each_upgrade_to_settle() {
-        let first = Some([(1, 100, 10, 1, 0); TRACKED.len()]);
-        let second = Some([(1, 200, 20, 2, 0); TRACKED.len()]);
+        let (_dir, package) = make_package();
+        replace_file(&package.executable(), b"first", 0o755);
         let mut watcher = Watcher::default();
 
         // One sighting says nothing yet; a second identical one confirms it.
-        assert!(!watcher.observe(first));
+        assert!(!watcher.observe(package.inspect()));
         assert_eq!(watcher.status(), Status::Idle);
-        assert!(watcher.observe(first));
+        assert!(watcher.observe(package.inspect()));
         assert_eq!(watcher.status(), Status::RestartRequired);
 
         // A later upgrade settles the same way and brings a dismissed notice back.
         watcher.dismissed = true;
-        assert!(!watcher.observe(second));
+        let first = package.inspect();
+        replace_file(&package.executable(), b"second", 0o755);
+        assert!(!watcher.observe(package.inspect()));
         assert_eq!(watcher.confirmed, first);
-        assert!(watcher.observe(second));
-        assert_eq!(watcher.confirmed, second);
+        assert!(watcher.observe(package.inspect()));
+        assert_eq!(watcher.confirmed, package.inspect());
         assert!(!watcher.dismissed);
 
         // Nothing found on disk changes a restart under way.
