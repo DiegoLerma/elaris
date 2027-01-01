@@ -238,6 +238,19 @@ impl Package {
             crate::engine::wake_all_windows();
         }
     }
+
+    fn approved_command(&self) -> std::io::Result<Command> {
+        let found = self.inspect();
+        // A second upgrade may replace the executable while the resource tree is being scanned.
+        let unchanged = found.is_some() && self.fingerprint() == found;
+        let watcher = self.watcher();
+        if !watcher.approved || !unchanged || found != watcher.confirmed {
+            return Err(std::io::Error::other(
+                "package changed or restart no longer approved",
+            ));
+        }
+        Ok(relaunch_command(&self.executable()))
+    }
 }
 
 /// Captures the running native package installation before an upgrade can unlink `/proc/self/exe`.
@@ -326,36 +339,38 @@ pub(crate) fn begin_restart() -> RestartCheck {
 /// `beforeunload` cancels the restart instead of exiting without a relaunch.
 pub(crate) fn approve_restart() -> RestartCheck {
     package().map_or(RestartCheck::Unavailable, |package| {
-        package.advance_restart(true)
+        // current_exe() can now name an unlinked binary. Keep launches received during inspection.
+        elaris_ui::defer_instance_handoffs(true);
+        let check = package.advance_restart(true);
+        if check != RestartCheck::Ready {
+            elaris_ui::defer_instance_handoffs(false);
+        }
+        check
     })
 }
 
 pub(crate) fn cancel_restart() {
     if let Some(package) = package() {
         package.cancel_restart();
+        elaris_ui::defer_instance_handoffs(false);
     }
 }
 
-/// Replaces this process with the approved package binary after engine shutdown.
+/// Relaunch after engine shutdown and socket release. A handed-off launch can start the new instance.
 pub(crate) fn finish() {
     let Some(package) = package() else {
         return;
     };
-    let expected = {
-        let watcher = package.watcher();
-        if !watcher.approved {
-            return;
-        }
-        watcher.confirmed
-    };
-    if package.inspect() != expected {
-        elaris_core::log::error!(
-            "lifecycle",
-            "package update relaunch aborted: installed package changed or became unavailable"
-        );
+    if !package.watcher().approved {
         return;
     }
-    let error = relaunch_command(&package.executable()).exec();
+    if elaris_ui::retry_instance_handoffs(|| package.approved_command()) {
+        return;
+    }
+    let error = match package.approved_command() {
+        Ok(mut command) => command.exec(),
+        Err(error) => error,
+    };
     elaris_core::log::error!("lifecycle", "package update relaunch failed: {error}");
 }
 
@@ -724,6 +739,28 @@ mod tests {
             String::from_utf8(output.stdout).unwrap(),
             "argc=0;res=unset"
         );
+    }
+
+    #[test]
+    fn handoff_requires_the_still_approved_package_for_every_launch() {
+        let (_dir, package) = make_package();
+        let executable = package.executable();
+        replace_file(&executable, b"upgrade", 0o755);
+        package.check();
+        package.check();
+        assert_eq!(package.advance_restart(false), RestartCheck::Ready);
+        assert!(package.approved_command().is_err());
+        assert_eq!(package.advance_restart(true), RestartCheck::Ready);
+        let command = package.approved_command().unwrap();
+        assert_eq!(command.get_program(), executable.as_os_str());
+        assert!(command.get_args().next().is_none());
+        package.cancel_restart();
+        assert!(package.approved_command().is_err());
+
+        assert_eq!(package.advance_restart(false), RestartCheck::Ready);
+        assert_eq!(package.advance_restart(true), RestartCheck::Ready);
+        replace_file(&executable, b"another-upgrade", 0o755);
+        assert!(package.approved_command().is_err());
     }
 
     #[test]

@@ -246,6 +246,8 @@ pub(crate) fn launch_arguments() -> (Vec<String>, Vec<std::path::PathBuf>) {
 pub(crate) use handoff::{exited, launches_waiting, on_relaunch, reopen, served};
 #[cfg(target_os = "linux")]
 pub(crate) use handoff::token_waiting;
+#[cfg(target_os = "linux")]
+pub use handoff::{defer_instance_handoffs, retry_instance_handoffs};
 
 /// A reopen is over (Linux): a token its launch left that no window took goes, so an unrelated
 /// window opened later doesn't take it. A launch with links keeps its token for the window the
@@ -347,9 +349,16 @@ mod handoff {
     struct Waiting {
         launches: Vec<PendingLaunch>,
         exited: bool,
+        #[cfg(target_os = "linux")]
+        deferred: bool,
     }
 
-    static WAITING: Mutex<Waiting> = Mutex::new(Waiting { launches: Vec::new(), exited: false });
+    static WAITING: Mutex<Waiting> = Mutex::new(Waiting {
+        launches: Vec::new(),
+        exited: false,
+        #[cfg(target_os = "linux")]
+        deferred: false,
+    });
     /// The ids of the last launches acted on, oldest first.
     static ACTED: Mutex<std::collections::VecDeque<String>> = Mutex::new(std::collections::VecDeque::new());
     /// Whether `WAITING` holds a launch: the loop's per-turn check costs a load.
@@ -410,8 +419,46 @@ mod handoff {
 
     /// The loop goes on with a window shown: the launches so far reached it.
     pub(crate) fn served() {
-        WAITING.lock().unwrap_or_else(|e| e.into_inner()).launches.clear();
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(target_os = "linux")]
+        if waiting.deferred && (waiting.exited || crate::quit::quitting()) { return; }
+        waiting.launches.clear();
         PENDING.store(false, Ordering::Release);
+    }
+
+    /// Hold unserved launches for an app replacing its executable. Undo this if quitting is cancelled.
+    #[cfg(target_os = "linux")]
+    pub fn defer_instance_handoffs(defer: bool) {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        if defer {
+            // Age out old launches before the replacement check and shutdown can delay the loop.
+            waiting.launches.retain(|(at, ..)| at.elapsed() < UNSERVED_FOR);
+        }
+        waiting.deferred = defer;
+    }
+
+    /// After `release_instance`, retry each unserved launch with a freshly validated replacement.
+    /// A successful launch starts the app itself, so the caller needn't start it again.
+    #[cfg(target_os = "linux")]
+    pub fn retry_instance_handoffs(mut command: impl FnMut() -> std::io::Result<std::process::Command>) -> bool {
+        let launches = {
+            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            if !std::mem::take(&mut waiting.deferred) { return false; }
+            PENDING.store(false, Ordering::Release);
+            std::mem::take(&mut waiting.launches)
+        };
+        let mut started = false;
+        for (_, args, cwd, token) in launches {
+            match command().and_then(|mut cmd| {
+                cmd.env_remove("XDG_ACTIVATION_TOKEN").env_remove("DESKTOP_STARTUP_ID");
+                crate::relaunch::configure_launch(&mut cmd, args, cwd, token.as_deref());
+                cmd.spawn().map(drop)
+            }) {
+                Ok(()) => started = true,
+                Err(e) => eprintln!("rune: couldn't hand a launch to the replacement: {e}"),
+            }
+        }
+        started
     }
 
     /// The loop ended: each launch no window served starts the app again once this process lets
@@ -420,6 +467,8 @@ mod handoff {
         let launches = {
             let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
             waiting.exited = true;
+            #[cfg(target_os = "linux")]
+            if waiting.deferred { return; }
             std::mem::take(&mut waiting.launches)
         };
         for (at, args, cwd, token) in launches {
@@ -499,13 +548,15 @@ mod handoff {
     /// ended, it starts the app again instead.
     pub(super) fn deliver(launch: Launch) {
         let Launch { args, cwd, links, files, token, deliver_args } = launch;
-        if crate::quit::quitting() {
-            crate::relaunch::spawn_with(args, cwd, token);
-            return;
-        }
+        let quitting = crate::quit::quitting();
         {
             let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-            if waiting.exited {
+            if quitting || waiting.exited {
+                #[cfg(target_os = "linux")]
+                if waiting.deferred {
+                    waiting.launches.push((crate::time::now(), args, cwd, token));
+                    return;
+                }
                 drop(waiting);
                 crate::relaunch::spawn_with(args, cwd, token);
                 return;
