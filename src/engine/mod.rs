@@ -108,7 +108,8 @@ pub(crate) fn has_unfinished_downloads(window_engine: Option<&Engine>) -> bool {
     }
     engine
         .updates
-        .collect_pending()
+        .receive()
+        .queue
         .iter()
         .any(|update| matches!(update, Update::DownloadPrompt(tab, ..) if tab.is_live()))
 }
@@ -120,17 +121,6 @@ pub(crate) fn finish(last: impl FnOnce()) {
     thread::finish(last);
     #[cfg(not(feature = "ladybird-bridge"))]
     last();
-}
-
-pub(crate) fn wake_window(window: u64) {
-    let notify = WINDOW_WAKERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .and_then(|wakers| wakers.get(&window).cloned());
-    if let Some(notify) = notify {
-        notify();
-    }
 }
 
 pub(crate) fn wake_all_windows() {
@@ -484,6 +474,49 @@ impl Restarts {
     }
 }
 
+struct PendingUpdates {
+    receiver: Receiver<Update>,
+    queue: VecDeque<Update>,
+    enabled_extensions: Option<Vec<String>>,
+    failed: bool,
+}
+
+impl PendingUpdates {
+    #[cfg(any(test, feature = "ladybird-bridge"))]
+    fn new(receiver: Receiver<Update>) -> Self {
+        Self {
+            receiver,
+            queue: VecDeque::new(),
+            enabled_extensions: None,
+            failed: false,
+        }
+    }
+
+    /// Apply registry changes once, in engine order. A reply can sit in another window's
+    /// queue longer than the fresh bindings that follow it.
+    fn receive(&mut self) {
+        for mut update in self.receiver.try_iter() {
+            match &mut update {
+                Update::ExtensionBindings(bindings) if !self.failed => {
+                    self.enabled_extensions = bindings.enabled.take();
+                }
+                Update::Extensions(_, _, _, Ok(list)) => {
+                    let installed = list.extensions.iter().filter(|e| e.copyable).map(|e| &e.id);
+                    self.enabled_extensions
+                        .take_if(|ids| installed.ne(ids.iter()));
+                }
+                // A command can fail before the runtime reports callbacks it already buffered.
+                Update::Failed(_) | Update::Restarted(_) => {
+                    self.failed = matches!(update, Update::Failed(_));
+                    self.enabled_extensions = None;
+                }
+                _ => {}
+            }
+            self.queue.push_back(update);
+        }
+    }
+}
+
 struct SharedUpdates {
     /// Held by each accepted Save As, then by its batch until the engine reports download events.
     #[cfg(target_os = "linux")]
@@ -495,8 +528,7 @@ struct SharedUpdates {
     extension_bindings: Mutex<Option<elaris::ladybird::ExtensionBindings>>,
     /// Whether the first bindings of this run named a New Tab page.
     first_new_tab: OnceLock<bool>,
-    receiver: Mutex<Receiver<Update>>,
-    pending: Mutex<VecDeque<Update>>,
+    pending: Mutex<PendingUpdates>,
     /// How many times the engine has been restarted after failing. Every window compares it with
     /// the count it last saw, since an update would reach only one of them. Held while a command is
     /// queued and while a restart empties the queue, so none slips in between with an old count.
@@ -514,17 +546,19 @@ struct SharedUpdates {
 }
 
 impl SharedUpdates {
-    fn collect_pending(&self) -> std::sync::MutexGuard<'_, VecDeque<Update>> {
+    fn receive(&self) -> std::sync::MutexGuard<'_, PendingUpdates> {
         let mut pending = self
             .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let receiver = self
-            .receiver
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pending.extend(receiver.try_iter());
+        pending.receive();
         pending
+    }
+
+    #[cfg(any(test, feature = "ladybird-bridge"))]
+    fn backend_stopped(&self) {
+        // A queued snapshot from the old engine must not undo the invalidation.
+        self.receive().enabled_extensions = None;
     }
 
     fn forgetting(&self) -> std::sync::MutexGuard<'_, HashMap<ProfileId, Vec<u64>>> {
@@ -841,6 +875,10 @@ impl Engine {
             .clone()
     }
 
+    pub(crate) fn enabled_extensions(&self) -> Option<Vec<String>> {
+        self.updates.receive().enabled_extensions.clone()
+    }
+
     pub(crate) fn extension_bindings_ready(&self) -> bool {
         self.updates
             .extension_bindings
@@ -1039,8 +1077,8 @@ impl Engine {
         private: bool,
         profile_wide: bool,
     ) -> Vec<Update> {
-        let mut pending = self.updates.collect_pending();
-        if pending.is_empty() {
+        let mut pending = self.updates.receive();
+        if pending.queue.is_empty() {
             return Vec::new();
         }
         let owns = membership();
@@ -1055,7 +1093,7 @@ impl Engine {
         // arrive together, so only look up each run of the same tab once.
         let mut last_owned = None;
         let deleted = self.updates.deleted();
-        while let Some(update) = pending.pop_front() {
+        while let Some(update) = pending.queue.pop_front() {
             if matches!(update, Update::WindowRequest(..)) {
                 retained.push_back(update);
                 continue;
@@ -1161,7 +1199,7 @@ impl Engine {
                 None => owned.push(update),
             }
         }
-        *pending = retained;
+        pending.queue = retained;
         owned
     }
 
@@ -1177,10 +1215,10 @@ impl Engine {
             .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let index = pending.iter().position(
+        let index = pending.queue.iter().position(
             |update| matches!(update, Update::WindowRequest(_, request) if accepts(request)),
         )?;
-        let Update::WindowRequest(id, request) = pending.remove(index)? else {
+        let Update::WindowRequest(id, request) = pending.queue.remove(index)? else {
             unreachable!()
         };
         Some((id, request))
@@ -1200,8 +1238,8 @@ impl Engine {
     /// lost. A restart is counted after the old engine's last report, so for a window that has
     /// noticed one this is all the old engine said of the tab.
     pub(crate) fn discard_tab_updates(&self, tab: TabId) {
-        let mut pending = self.updates.collect_pending();
-        pending.retain_mut(|update| {
+        let mut pending = self.updates.receive();
+        pending.queue.retain_mut(|update| {
             if let Update::Extensions(id, _, ExtensionTarget::Removal { visit, .. }, _) = update
                 && *id == tab
             {
@@ -1216,14 +1254,16 @@ impl Engine {
     /// downloads again.
     pub(crate) fn forget_private_downloads(&self) {
         let profile = self.owner.profile;
-        let mut pending = self.updates.collect_pending();
+        let mut pending = self.updates.receive();
         // Before the command is sent, as its answer can arrive at once.
         self.updates
             .forgetting()
             .entry(profile)
             .or_default()
             .push(self.generation());
-        pending.retain(|update| update.origin() != Some(ContextKey::Private(profile)));
+        pending
+            .queue
+            .retain(|update| update.origin() != Some(ContextKey::Private(profile)));
         drop(pending);
         // A restarted engine this window has not noticed knows none of them, and the old one's
         // last reports were all queued above.
@@ -1241,9 +1281,9 @@ impl Engine {
     fn forget_profile(&self, profile: ProfileId) {
         #[cfg(feature = "ladybird-bridge")]
         self.updates.interrupted.forget_profile(profile);
-        let mut pending = self.updates.collect_pending();
+        let mut pending = self.updates.receive();
         self.updates.deleted().insert(profile);
-        pending.retain(|update| {
+        pending.queue.retain(|update| {
             update
                 .origin()
                 .is_none_or(|origin| origin.profile() != profile)
@@ -1303,6 +1343,21 @@ pub(crate) fn manage_extensions(
     (result, installed)
 }
 
+/// Management replies precede the callbacks from the same command drain. A window can
+/// poll after each callback, so only the last may grant access. Keep shortcut and New
+/// Tab changes in order, including the first answer used by hidden startup tabs.
+#[cfg(any(test, feature = "ladybird-bridge"))]
+pub(crate) fn report_runtime_events(mut events: Vec<Update>, report: impl FnMut(Update)) {
+    let snapshots = events.iter_mut().rev().filter_map(|event| match event {
+        Update::ExtensionBindings(bindings) => Some(bindings),
+        _ => None,
+    });
+    for earlier in snapshots.skip(1) {
+        earlier.enabled = None;
+    }
+    events.into_iter().for_each(report);
+}
+
 /// Install request numbers start over in each registry. A window can still send
 /// an old answer after the restart queue was drained, before its next poll.
 #[cfg(any(test, feature = "ladybird-bridge"))]
@@ -1355,6 +1410,7 @@ pub(crate) struct FakeEngine {
 impl Engine {
     /// Plays the engine thread restarting Ladybird.
     pub(crate) fn fake_restart(&self) {
+        self.updates.backend_stopped();
         self.updates.restarts().begin();
     }
 
@@ -1378,8 +1434,7 @@ impl Engine {
                 extension_icons: Mutex::default(),
                 extension_bindings: Mutex::default(),
                 first_new_tab: OnceLock::new(),
-                receiver: Mutex::new(updates),
-                pending: Mutex::new(VecDeque::new()),
+                pending: Mutex::new(PendingUpdates::new(updates)),
                 restarts: Mutex::default(),
                 failure: Mutex::default(),
                 forgetting: Mutex::default(),
