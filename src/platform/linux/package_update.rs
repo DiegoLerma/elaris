@@ -56,20 +56,34 @@ pub(crate) enum RestartCheck {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Restart {
+    #[default]
+    Idle,
+    Pending,
+    Approved,
+    HandoffsOnly,
+}
+
+impl Restart {
+    fn allows_handoffs(self) -> bool {
+        matches!(self, Self::Approved | Self::HandoffsOnly)
+    }
+}
+
 #[derive(Debug, Default)]
 struct Watcher {
     /// A replacement seen once, which counts when the next check finds it unchanged.
     pending: Option<Fingerprint>,
     confirmed: Option<Fingerprint>,
     dismissed: bool,
-    restarting: bool,
-    approved: bool,
+    restart: Restart,
 }
 
 impl Watcher {
     fn status(&self) -> Status {
         match self.confirmed {
-            Some(_) if self.restarting => Status::Restarting,
+            Some(_) if self.restart != Restart::Idle => Status::Restarting,
             Some(_) => Status::RestartRequired,
             None => Status::Idle,
         }
@@ -77,7 +91,7 @@ impl Watcher {
 
     /// Applies one inspection of the disk. Returns whether what the user sees changed.
     fn observe(&mut self, found: Option<Fingerprint>) -> bool {
-        if self.restarting {
+        if self.restart != Restart::Idle {
             return false;
         }
         if found.is_none() {
@@ -206,12 +220,20 @@ impl Package {
         let installed = self.executable().exists();
         let outcome = {
             let mut watcher = self.watcher();
-            if watcher.restarting != approving || watcher.confirmed.is_none() {
+            let expected = if approving {
+                Restart::Pending
+            } else {
+                Restart::Idle
+            };
+            if watcher.restart != expected || watcher.confirmed.is_none() {
                 return RestartCheck::Unavailable;
             }
             let ready = found == watcher.confirmed && watcher.pending.is_none();
-            watcher.restarting = ready;
-            watcher.approved = ready && approving;
+            watcher.restart = match (ready, approving) {
+                (false, _) => Restart::Idle,
+                (true, false) => Restart::Pending,
+                (true, true) => Restart::Approved,
+            };
             if ready {
                 RestartCheck::Ready
             } else if installed {
@@ -229,13 +251,16 @@ impl Package {
     }
 
     fn cancel_restart(&self) {
-        let cancelled = {
-            let mut watcher = self.watcher();
-            watcher.approved = false;
-            std::mem::take(&mut watcher.restarting)
-        };
-        if cancelled {
+        let previous = std::mem::take(&mut self.watcher().restart);
+        if previous != Restart::Idle {
             crate::engine::wake_all_windows();
+        }
+    }
+
+    fn storage_failed(&self) {
+        let mut watcher = self.watcher();
+        if watcher.restart == Restart::Approved {
+            watcher.restart = Restart::HandoffsOnly;
         }
     }
 
@@ -244,7 +269,7 @@ impl Package {
         // A second upgrade may replace the executable while the resource tree is being scanned.
         let unchanged = found.is_some() && self.fingerprint() == found;
         let watcher = self.watcher();
-        if !watcher.approved || !unchanged || found != watcher.confirmed {
+        if !watcher.restart.allows_handoffs() || !unchanged || found != watcher.confirmed {
             return Err(std::io::Error::other(
                 "package changed or restart no longer approved",
             ));
@@ -356,15 +381,24 @@ pub(crate) fn cancel_restart() {
     }
 }
 
+/// Shutdown is irreversible. Suppress automatic restart, but still honor accepted launches.
+pub(crate) fn storage_failed() {
+    if let Some(package) = package() {
+        package.storage_failed();
+    }
+}
+
 /// Relaunch after engine shutdown and socket release. A handed-off launch can start the new instance.
 pub(crate) fn finish() {
     let Some(package) = package() else {
         return;
     };
-    if !package.watcher().approved {
+    if !package.watcher().restart.allows_handoffs() {
         return;
     }
-    if elaris_ui::retry_instance_handoffs(|| package.approved_command()) {
+    if elaris_ui::retry_instance_handoffs(|| package.approved_command())
+        || package.watcher().restart != Restart::Approved
+    {
         return;
     }
     let error = match package.approved_command() {
@@ -707,12 +741,12 @@ mod tests {
         assert!(!watcher.dismissed);
 
         // Nothing found on disk changes a restart under way.
-        watcher.restarting = true;
+        watcher.restart = Restart::Pending;
         assert!(!watcher.observe(None));
         assert_eq!(watcher.status(), Status::Restarting);
 
         // Uninstalling or rolling back clears the notice.
-        watcher.restarting = false;
+        watcher.restart = Restart::Idle;
         assert!(watcher.observe(None));
         assert_eq!(watcher.status(), Status::Idle);
     }
@@ -762,6 +796,27 @@ mod tests {
     }
 
     #[test]
+    fn storage_failure_keeps_only_handoffs_to_the_approved_package() {
+        let (_dir, package) = make_package();
+        let executable = package.executable();
+        replace_file(&executable, b"upgrade", 0o755);
+        package.check();
+        package.check();
+        assert_eq!(package.advance_restart(false), RestartCheck::Ready);
+        assert_eq!(package.advance_restart(true), RestartCheck::Ready);
+
+        // Multiple windows may fail to flush during the same shutdown.
+        package.storage_failed();
+        package.storage_failed();
+        assert_eq!(package.watcher().restart, Restart::HandoffsOnly);
+        assert!(package.approved_command().is_ok());
+        replace_file(&executable, b"second upgrade", 0o755);
+        package.check();
+        package.check();
+        assert!(package.approved_command().is_err());
+    }
+
+    #[test]
     fn restart_waits_for_a_second_upgrade_to_settle() {
         let (dir, package) = make_package();
         let executable = dir.path().join("bin/elaris");
@@ -784,9 +839,9 @@ mod tests {
         package.check();
         assert_eq!(package.advance_restart(false), RestartCheck::Ready);
         assert_eq!(package.advance_restart(true), RestartCheck::Ready);
-        assert!(package.watcher().approved);
+        assert_eq!(package.watcher().restart, Restart::Approved);
         package.cancel_restart();
-        assert!(!package.watcher().approved);
+        assert_eq!(package.watcher().restart, Restart::Idle);
 
         // A package mid-unpack may still arrive, but an uninstalled one has nothing to start.
         fs::remove_file(dir.path().join("libexec/ladybird-media")).unwrap();
@@ -809,6 +864,6 @@ mod tests {
         replace_file(&executable, b"upgrade-2-during-close", 0o755);
         assert_eq!(package.advance_restart(true), RestartCheck::Updating);
         assert_eq!(package.watcher().status(), Status::RestartRequired);
-        assert!(!package.watcher().approved);
+        assert_eq!(package.watcher().restart, Restart::Idle);
     }
 }

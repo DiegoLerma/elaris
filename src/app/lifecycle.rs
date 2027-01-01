@@ -501,7 +501,7 @@ pub(crate) fn shut_down(state: &mut AppState, _: &mut Tx) {
         #[cfg(all(target_os = "linux", feature = "linux-updates"))]
         super::linux_updates::cancel_install();
         #[cfg(target_os = "linux")]
-        crate::platform::linux::package_update::cancel_restart();
+        crate::platform::linux::package_update::storage_failed();
     }
 }
 
