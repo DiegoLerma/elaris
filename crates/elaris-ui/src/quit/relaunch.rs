@@ -57,7 +57,7 @@ fn start(args: Vec<std::ffi::OsString>, cwd: Option<std::path::PathBuf>, wait_va
         return if status.success() { Ok(()) } else { Err(std::io::Error::other(format!("open -n exited with {status}"))) };
     }
     let mut cmd = Command::new(&exe);
-    configure_launch(&mut cmd, args, cwd, token);
+    configure_launch(&mut cmd, &args, cwd, token);
     cmd.env(wait_var, &pid);
     #[cfg(target_os = "windows")]
     {
@@ -74,7 +74,7 @@ fn start(args: Vec<std::ffi::OsString>, cwd: Option<std::path::PathBuf>, wait_va
     cmd.spawn().map(drop)
 }
 
-pub(crate) fn configure_launch(cmd: &mut std::process::Command, args: Vec<std::ffi::OsString>, cwd: Option<std::path::PathBuf>, token: Option<&str>) {
+pub(crate) fn configure_launch(cmd: &mut std::process::Command, args: &[std::ffi::OsString], cwd: Option<std::path::PathBuf>, token: Option<&str>) {
     use std::process::Stdio;
     // Only this launch's wait goes to the new process, not one this process was started with.
     cmd.args(args).env_remove(AFTER);

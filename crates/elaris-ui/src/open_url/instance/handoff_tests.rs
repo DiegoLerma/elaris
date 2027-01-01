@@ -29,7 +29,7 @@ fn package_restart_handoff_retries_each_unserved_launch_once() {
 
     let root = exe.parent().unwrap();
     let replacement = root.join("replacement");
-    fs::write(&replacement, b"#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$XDG_ACTIVATION_TOKEN\" \"$@\" > recording\nmv recording served\n").unwrap();
+    fs::write(&replacement, b"#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$XDG_ACTIVATION_TOKEN\" \"$@\" >> \"$0.$XDG_ACTIVATION_TOKEN\"\n").unwrap();
     fs::set_permissions(&replacement, fs::Permissions::from_mode(0o755)).unwrap();
     fs::rename(replacement, &exe).unwrap();
     assert!(std::env::current_exe().unwrap().as_os_str().as_encoded_bytes().ends_with(b" (deleted)"));
@@ -37,11 +37,16 @@ fn package_restart_handoff_retries_each_unserved_launch_once() {
     let send = |id: &str| {
         let cwd = root.join(id);
         fs::create_dir(&cwd).unwrap();
+        let args = if id == "gone" {
+            vec!["  https://example.org/gone  ".into(), OsString::from_vec(b"/file-\xff".to_vec())]
+        } else {
+            vec![format!("https://example.org/{id}").into(), OsString::from_vec(b"file-\xff".to_vec())]
+        };
         assert!(relaunched(DecodedMessage {
             id: Some(id.into()),
             token: Some(format!("token-{id}")),
             cwd: Some(cwd),
-            args: vec![format!("https://example.org/{id}").into(), OsString::from_vec(b"file-\xff".to_vec())],
+            args,
         }));
     };
     defer_instance_handoffs(true);
@@ -54,27 +59,39 @@ fn package_restart_handoff_retries_each_unserved_launch_once() {
     send("second");
     exited();
     send("late");
+    send("gone");
+    fs::remove_dir(root.join("gone")).unwrap();
     served();
 
     let mut attempts = 0;
     assert!(retry_instance_handoffs(|| {
         attempts += 1;
-        Ok(Command::new(&exe))
+        // A transient failure must retry with the original directory, raw argv and token.
+        Ok(if attempts == 2 { Command::new(root.join("missing")) } else { Command::new(&exe) })
     }));
-    assert_eq!(attempts, 3);
+    assert_eq!(attempts, 6);
     assert!(!retry_instance_handoffs(|| panic!("launch was replayed twice")));
     let deadline = crate::time::now() + Duration::from_secs(5);
-    for id in ["first", "second", "late"] {
-        let cwd = root.join(id);
-        let receipt = cwd.join("served");
-        while !receipt.exists() && crate::time::now() < deadline {
+    for id in ["first", "second", "late", "gone"] {
+        let receipt = exe.with_extension(format!("token-{id}"));
+        let expected = if id == "gone" {
+            b"/\ntoken-gone\n  https://example.org/gone  \n/file-\xff\n".to_vec()
+        } else {
+            let mut bytes = root.join(id).into_os_string().into_vec();
+            bytes.extend_from_slice(format!("\ntoken-{id}\nhttps://example.org/{id}\n").as_bytes());
+            bytes.extend_from_slice(b"file-\xff\n");
+            bytes
+        };
+        while fs::read(&receipt).unwrap_or_default().len() < expected.len() && crate::time::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let mut expected = cwd.into_os_string().into_vec();
-        expected.extend_from_slice(format!("\ntoken-{id}\nhttps://example.org/{id}\n").as_bytes());
-        expected.extend_from_slice(b"file-\xff\n");
         assert_eq!(fs::read(receipt).unwrap(), expected);
     }
+
+    defer_instance_handoffs(true);
+    send("relative");
+    fs::remove_dir(root.join("relative")).unwrap();
+    assert!(!retry_instance_handoffs(|| Ok(Command::new(&exe))));
 }
 
 #[test]

@@ -437,6 +437,16 @@ mod handoff {
         waiting.deferred = defer;
     }
 
+    #[cfg(target_os = "linux")]
+    fn independent_of_cwd(args: &[OsString]) -> bool {
+        args.iter().all(|arg| {
+            std::path::Path::new(arg).is_absolute() || arg.to_str().is_some_and(|arg| {
+                let (links, files) = super::sort_arguments(&[arg.trim()]);
+                !links.is_empty() || !files.is_empty()
+            })
+        })
+    }
+
     /// After `release_instance`, retry each unserved launch with a freshly validated replacement.
     /// A successful launch starts the app itself, so the caller needn't start it again.
     #[cfg(target_os = "linux")]
@@ -449,13 +459,22 @@ mod handoff {
         };
         let mut started = false;
         for (_, args, cwd, token) in launches {
-            match command().and_then(|mut cmd| {
+            let spawn = |mut cmd: std::process::Command, cwd| {
                 cmd.env_remove("XDG_ACTIVATION_TOKEN").env_remove("DESKTOP_STARTUP_ID");
-                crate::relaunch::configure_launch(&mut cmd, args, cwd, token.as_deref());
+                crate::relaunch::configure_launch(&mut cmd, &args, cwd, token.as_deref());
                 cmd.spawn().map(drop)
+            };
+            match command().and_then(|cmd| {
+                if spawn(cmd, cwd.clone()).is_ok() { return Ok(()); }
+                // The caller's directory may have disappeared. Never rebase a relative argument.
+                let retry_cwd = match cwd {
+                    Some(dir) if !dir.is_dir() && independent_of_cwd(&args) => Some("/".into()),
+                    other => other,
+                };
+                spawn(command()?, retry_cwd)
             }) {
                 Ok(()) => started = true,
-                Err(e) => eprintln!("rune: couldn't hand a launch to the replacement: {e}"),
+                Err(e) => eprintln!("rune: couldn't hand a launch to the replacement: {}", e.kind()),
             }
         }
         started
