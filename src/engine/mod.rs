@@ -98,6 +98,10 @@ pub(crate) fn has_unfinished_downloads(window_engine: Option<&Engine>) -> bool {
     let Some(engine) = window_engine.or(process_engine()) else {
         return false;
     };
+    // Check queued saves first: the engine reports their transfers before releasing them.
+    if Arc::strong_count(&engine.updates.accepted_saves) > 1 {
+        return true;
+    }
     #[cfg(feature = "ladybird-bridge")]
     if engine.updates.transfers.active() {
         return true;
@@ -481,6 +485,9 @@ impl Restarts {
 }
 
 struct SharedUpdates {
+    /// Held by each accepted Save As, then by its batch until the engine reports download events.
+    #[cfg(target_os = "linux")]
+    accepted_saves: Arc<()>,
     #[cfg(feature = "ladybird-bridge")]
     transfers: thread::Transfers,
     tab_memory: tab_memory::TabMemory,
@@ -722,6 +729,25 @@ impl Engine {
     /// Caller holds the restart lock through admission and send.
     fn queue_current(&self, command: Command) -> bool {
         self.admit(&command) && self.commands.send(command).is_ok()
+    }
+
+    pub(crate) fn reply_to_download(
+        &self,
+        tab: TabId,
+        request_id: u64,
+        destination: Option<std::path::PathBuf>,
+    ) {
+        self.send(Command::View(
+            tab,
+            ViewCommand::ReplyToDownload {
+                request_id,
+                #[cfg(target_os = "linux")]
+                pending: destination
+                    .as_ref()
+                    .map(|_| Arc::clone(&self.updates.accepted_saves)),
+                destination,
+            },
+        ));
     }
 
     #[cfg(any(test, feature = "ladybird-bridge"))]
@@ -1344,6 +1370,8 @@ impl Engine {
             application: false,
             generation: Arc::default(),
             updates: Arc::new(SharedUpdates {
+                #[cfg(target_os = "linux")]
+                accepted_saves: Default::default(),
                 #[cfg(feature = "ladybird-bridge")]
                 transfers: Default::default(),
                 tab_memory: Default::default(),

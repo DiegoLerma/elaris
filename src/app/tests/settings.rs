@@ -344,6 +344,7 @@ fn download_replies(fake: &crate::engine::FakeEngine) -> Vec<(TabId, u64, Option
                 ViewCommand::ReplyToDownload {
                     request_id,
                     destination,
+                    ..
                 },
             ) => Some((tab, request_id, destination)),
             _ => None,

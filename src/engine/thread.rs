@@ -122,6 +122,8 @@ pub(super) fn start<B: Backend>(
     let (sender, updates) = channel();
     let wake = Wake::default();
     let updates = Arc::new(SharedUpdates {
+        #[cfg(target_os = "linux")]
+        accepted_saves: Default::default(),
         transfers: Default::default(),
         tab_memory: Default::default(),
         extension_icons: Mutex::default(),
@@ -435,7 +437,20 @@ fn serve<B: Backend>(
     let mut progress = elaris_core::downloads::PublicProgress::default();
     loop {
         // A shutdown or a closed channel stops the loop before another blocking wait.
+        #[cfg(target_os = "linux")]
+        let mut saves = None;
         let running = drain_for_runtime(commands, generation, |command| {
+            #[cfg(target_os = "linux")]
+            if let Command::View(
+                _,
+                super::ViewCommand::ReplyToDownload {
+                    pending: Some(save),
+                    ..
+                },
+            ) = &command
+            {
+                saves = Some(Arc::clone(save));
+            }
             transfers.asked(&command);
             if let Some(update) = runtime.apply(command) {
                 report(update);
@@ -444,7 +459,15 @@ fn serve<B: Backend>(
         if !running {
             return Ok(());
         }
-        runtime.wait()?;
+        // Ladybird adds a chosen download synchronously. Report the whole batch before dropping
+        // its last reference, even when a stale or rejected reply raised no event to wake us.
+        #[cfg(target_os = "linux")]
+        let wait = saves.is_none();
+        #[cfg(not(target_os = "linux"))]
+        let wait = true;
+        if wait {
+            runtime.wait()?;
+        }
         let events = perf::time(Stage::Pump, || runtime.handle_events());
         #[cfg(target_os = "macos")]
         if events
@@ -813,6 +836,11 @@ mod tests {
     #[test]
     fn a_restart_answers_the_downloads_it_drops_to_their_own_context() {
         let (engine, fake) = Engine::fake();
+        #[cfg(target_os = "linux")]
+        {
+            engine.reply_to_download(crate::tab::TabId::next(), 1, Some("/tmp/page.zip".into()));
+            assert!(crate::engine::has_unfinished_downloads(Some(&engine)));
+        }
         let ids = [(); 2].map(|()| DownloadId::next().unwrap());
         let private = engine.in_mode(true);
         engine.send(Command::StartDownload(
@@ -827,6 +855,8 @@ mod tests {
         let told = RefCell::new(Vec::new());
         let report = |update| told.borrow_mut().push(update);
         assert!(begin_generation(&fake.commands, &engine.updates, &report));
+        #[cfg(target_os = "linux")]
+        assert!(!crate::engine::has_unfinished_downloads(Some(&engine)));
         assert!(matches!(
             &told.borrow()[..],
             [

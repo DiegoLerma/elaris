@@ -194,6 +194,42 @@ mod tests {
     }
 
     #[test]
+    fn accepted_save_as_blocks_restart_across_windows_until_each_reply_is_processed() {
+        use crate::engine::{Command, ViewCommand};
+
+        let (mut first, fake, tab) = window_with_page();
+        let mut second = AppState::new(Some("other.example"));
+        second
+            .browser
+            .connect(first.browser.engine().unwrap().clone());
+        let mut tx = Tx::default();
+        for request in 1..=2 {
+            fake.updates
+                .send(DownloadPrompt(tab, request, "report.pdf".into()))
+                .unwrap();
+            first.browser.poll();
+            let (_, _, reply) = first.browser.take_download_prompt().unwrap();
+            reply.send(Some(format!("/tmp/report-{request}.pdf").into()));
+            assert!(!first.browser.choosing_download_path());
+            assert!(!second.update_can_restart(&mut tx));
+        }
+
+        // Discarding the first reply must not clear the second.
+        let first_reply = fake.commands.try_iter().find(|command| {
+            matches!(
+                command,
+                Command::View(_, ViewCommand::ReplyToDownload { request_id: 1, .. })
+            )
+        });
+        drop(first_reply.unwrap());
+        let mut approved = true;
+        quit_after_approval(&mut second, &mut tx, || approved = false);
+        assert!(!approved);
+        drop(fake.commands);
+        assert!(second.update_can_restart(&mut tx));
+    }
+
+    #[test]
     fn a_save_request_in_the_close_poll_blocks_restart_until_answered() {
         let (mut state, fake, tab) = window_with_page();
         let mut tx = Tx::default();

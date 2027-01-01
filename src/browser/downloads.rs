@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use super::{Browser, Error};
-use crate::engine::{ClearReply, Command, DownloadAction, Engine, SessionCommand, ViewCommand};
+use crate::engine::{ClearReply, Command, DownloadAction, Engine, SessionCommand};
 use crate::tab::{Tab, TabId};
 use elaris_core::context::{ContainerId, ProfileId};
 use elaris_core::downloads::DownloadList;
@@ -24,13 +24,8 @@ impl DownloadReply {
     pub(crate) fn send(self, destination: Option<std::path::PathBuf>) {
         // A restarted bridge can reuse request numbers while the dialog is open.
         if self.engine.generation() == self.generation {
-            self.engine.send(Command::View(
-                self.tab,
-                ViewCommand::ReplyToDownload {
-                    request_id: self.request_id,
-                    destination,
-                },
-            ));
+            self.engine
+                .reply_to_download(self.tab, self.request_id, destination);
         }
         drop(self.keep_awake);
         // The tab's new window may be waiting to present its next request.
