@@ -335,7 +335,7 @@ pub(crate) fn request_restart() -> bool {
     let Some(mut shared) = lock() else {
         return false;
     };
-    if !shared.restart || !matches!(shared.service.state(), State::Ready(_)) {
+    if shared.approved || !shared.restart || !matches!(shared.service.state(), State::Ready(_)) {
         return false;
     }
     if shared.restart_revalidated {
