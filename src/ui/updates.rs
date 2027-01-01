@@ -9,18 +9,21 @@ use elaris_updater::{Failure, State};
 
 #[cfg(target_os = "linux")]
 use crate::platform::linux::package_update;
+#[cfg(target_os = "linux")]
 use crate::ui::components::widgets;
-use crate::ui::icons;
 use crate::ui::internal::PageContext;
 use crate::ui::theme::{self, Theme};
 
-pub(crate) fn section(cx: &mut PageContext) -> El {
+pub(crate) fn section(cx: &mut PageContext) -> Vec<El> {
     let state = state();
+    let channel_row = text(format!("Channel: {}", channel()))
+        .font(type_::LABEL)
+        .color(cx.theme.text_muted);
     #[cfg(target_os = "linux")]
     if state == State::Unsupported
         && let Some(row) = package_row(cx)
     {
-        return frame(cx.theme, vec![row]);
+        return vec![row, channel_row];
     }
     let title = status(&state);
     let mut rows = vec![text(title).font(type_::BODY).color(cx.theme.text).wrap()];
@@ -129,19 +132,8 @@ pub(crate) fn section(cx: &mut PageContext) -> El {
     if state != State::Unsupported {
         rows.extend(preferences(cx));
     }
-    frame(cx.theme, rows)
-}
-
-fn frame(theme: &Theme, rows: Vec<El>) -> El {
-    widgets::section_frame(theme)
-        .key("about-updates")
-        .child(widgets::section_heading(
-            &icons::RELOAD,
-            "Software updates",
-            &format!("Channel: {}", channel()),
-            theme,
-        ))
-        .child(widgets::rows(theme, rows))
+    rows.push(channel_row);
+    rows
 }
 
 /// What About says in place of the update status once a package upgrade needs a restart.
@@ -501,7 +493,7 @@ fn preferences(cx: &mut PageContext) -> Vec<El> {
                 let _ = (state, next);
             },
         );
-        widgets::switch_setting(cx, label, "", switch)
+        crate::ui::components::widgets::switch_setting(cx, label, "", switch)
     })
     .collect()
 }

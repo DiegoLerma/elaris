@@ -355,12 +355,25 @@ fn reassigning_a_space_trims_its_shown_and_parked_splits() {
 #[test]
 fn deleting_a_space_trims_its_splits_to_its_neighbours_limit() {
     let (mut browser, work, tabs) = two_wide_splits();
-    assert_eq!(
-        browser.delete_space(work),
-        Some(browser.spaces().first()),
-        "Default's space takes the tabs"
-    );
+    let [remembered, kept, excluded, ..] = tabs;
+    let home = browser.spaces().first();
+    browser.focus_space(home);
+    assert!(browser.active_tab().is_none());
+    assert_eq!(browser.remembered_tab(work), Some(remembered));
+    for id in [kept, excluded] {
+        browser.tab_mut(id).unwrap().close_view(false);
+    }
+    let (engine, _fake) = Engine::fake();
+    browser.connect(engine);
+    assert!(browser.tab(kept).unwrap().asleep);
+    assert!(browser.tab(excluded).unwrap().asleep);
+
+    assert_eq!(browser.delete_space(work), Some(home));
     assert_splits_trimmed(&browser, &tabs);
+    assert_eq!(browser.active_tab().map(Tab::id), Some(remembered));
+    assert_eq!(browser.visible_tabs(), [Some(remembered), Some(kept)]);
+    assert!(!browser.tab(kept).unwrap().asleep);
+    assert!(browser.tab(excluded).unwrap().asleep);
 }
 
 #[test]
@@ -619,7 +632,7 @@ fn a_profile_is_let_go_once_no_space_or_tab_uses_it() {
 fn the_last_space_of_a_profile_names_the_favourites_it_alone_shows() {
     let (mut browser, work, other) = space_of_other_profile();
     let home = browser.spaces().first();
-    browser
+    let mail = browser
         .restore_tab_into(
             "https://work.example/",
             "Work mail",
@@ -629,7 +642,7 @@ fn the_last_space_of_a_profile_names_the_favourites_it_alone_shows() {
             other,
         )
         .unwrap();
-    assert_eq!(browser.favourites_stranded_by(work), ["Work mail"]);
+    assert_eq!(browser.favourites_stranded_by(work), [mail]);
     assert!(browser.favourites_stranded_by(home).is_empty());
 
     let second = browser.create_space("Work 2", None, None, other).unwrap();
